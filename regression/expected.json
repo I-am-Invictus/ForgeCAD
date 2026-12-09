@@ -1,0 +1,36 @@
+{
+  "description": "Expected results for the M1 mechanical workflow regression asset. The volume expectations are the ANALYTIC values (computed independently from the plate's dimensions), which docs/assessment/MECHANICAL_WORKFLOW_TEST.md shows the kernel reproduces to ~1e-12; regression/run.py asserts the measured volumes are within tolerance_mm3 of these. timeline_features are the features document.inspect {timeline:true} must list, with no error and no warning on any of them. reopen_volume_mm3 is the volume a saved-and-reopened design (.sc) must measure; roundtrip_volume_mm3 is the volume the STEP re-import must measure (lossless for analytic geometry, identical to ~14 significant digits).",
+  "source": "docs/assessment/MECHANICAL_WORKFLOW_TEST.md (baseline commit 643b185a3f, SolidCraft web build v0.57.0)",
+  "tolerance_mm3": 1e-06,
+  "volume_series": [
+    {
+      "check": "extrude",
+      "volume_mm3": 32000.0,
+      "analytic": "width*height*thickness = 80*50*8"
+    },
+    {
+      "check": "fillet",
+      "volume_mm3": 31828.31853071796,
+      "analytic": "80*50*8 - 4*(1-pi/4)*5^2*8 (four R5 vertical corner fillets remove 4*(1-pi/4)*r^2*t)"
+    },
+    {
+      "check": "hole",
+      "volume_mm3": 31602.123859659496,
+      "analytic": "fillet volume - pi*3^2*8 (one 6 mm through-hole removes pi*r^2*t)"
+    },
+    {
+      "check": "pattern",
+      "volume_mm3": 30923.539846484102,
+      "analytic": "hole volume - 3*pi*3^2*8 (three more 6 mm holes on the 15 mm bolt circle at 90/180/270 deg)"
+    },
+    {
+      "check": "thickness-12",
+      "volume_mm3": 46385.30976972615,
+      "analytic": "80*50*12 - 4*(1-pi/4)*5^2*12 - 4*pi*3^2*12 (the whole downstream chain recomputed at thickness 12 mm)"
+    }
+  ],
+  "timeline_features": ["Sketch1", "Extrude1", "Fillet1", "Hole1", "CircularPattern1"],
+  "reopen_volume_mm3": 46385.30976972615,
+  "roundtrip_volume_mm3": 46385.30976972615,
+  "step_header": "ISO-10303-21"
+}

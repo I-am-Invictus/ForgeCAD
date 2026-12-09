@@ -1693,10 +1693,97 @@ fn find_chrome() -> Option<PathBuf> {
     if let Some(p) = installed.iter().map(PathBuf::from).find(|p| p.is_file()) {
         return Some(p);
     }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .flat_map(|d| ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].map(|n| d.join(n)))
-        .find(|p| p.is_file())
+    if let Some(path) = std::env::var_os("PATH")
+        && let Some(p) = std::env::split_paths(&path)
+            .flat_map(|d| ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"].map(|n| d.join(n)))
+            .find(|p| p.is_file())
+    {
+        return Some(p);
+    }
+    // A browser installed only into Playwright's cache — common on CI images and many dev machines
+    // — is invisible to the fixed paths and to PATH; look there too, as a last resort.
+    playwright_cache_dir().and_then(|cache| find_chrome_in_playwright_cache(&cache))
+}
+
+/// The root of Playwright's browser cache on this platform: `~/.cache/ms-playwright` on Linux,
+/// `~/Library/Caches/ms-playwright` on macOS, `%LOCALAPPDATA%\ms-playwright` on Windows.
+fn playwright_cache_dir() -> Option<PathBuf> {
+    let base = match std::env::consts::OS {
+        "macos" => std::env::var_os("HOME").map(PathBuf::from)?.join("Library").join("Caches"),
+        "windows" => std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?,
+        _ => match std::env::var_os("XDG_CACHE_HOME") {
+            Some(c) => PathBuf::from(c),
+            None => std::env::var_os("HOME").map(PathBuf::from)?.join(".cache"),
+        },
+    };
+    Some(base.join("ms-playwright"))
+}
+
+/// Where Playwright puts the Chrome executable for one `chromium-<revision>` directory, on this
+/// platform — whether or not it is actually there, so a test can build a fixture from it.
+fn playwright_chrome_exe_path(revision_dir: &Path) -> PathBuf {
+    match std::env::consts::OS {
+        "macos" => revision_dir.join("chrome-mac").join("Chromium.app/Contents/MacOS/Chromium"),
+        "windows" => revision_dir.join("chrome-win").join("chrome.exe"),
+        // Playwright names the Linux build folder after the machine it installed for:
+        // `chrome-linux` on x86-64, `chrome-linux-arm64` on arm64.
+        _ => {
+            let folder = if std::env::consts::ARCH == "aarch64" { "chrome-linux-arm64" } else { "chrome-linux" };
+            revision_dir.join(folder).join("chrome")
+        }
+    }
+}
+
+/// The Chrome executable Playwright installed for one `chromium-<revision>` directory, if it is there.
+fn playwright_chrome_exe(revision_dir: &Path) -> Option<PathBuf> {
+    let exe = playwright_chrome_exe_path(revision_dir);
+    exe.is_file().then_some(exe)
+}
+
+/// The revision number at the end of a `chromium-<n>` directory name (0 when there is none), so
+/// several installed revisions can be ordered deterministically.
+fn playwright_revision(dir: &Path) -> u64 {
+    dir.file_name().and_then(|n| n.to_str()).and_then(|name| name.rsplit('-').next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+/// The newest Chrome Playwright has installed in its browser cache, if any. `cache_root` is the
+/// `ms-playwright` directory itself — injected so the search can be tested against a fixture.
+fn find_chrome_in_playwright_cache(cache_root: &Path) -> Option<PathBuf> {
+    let mut revisions: Vec<PathBuf> = std::fs::read_dir(cache_root)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|name| name.starts_with("chromium") && !name.contains("headless")))
+        .collect();
+    // Newest revision first, so the pick does not depend on the order the directory lists them in.
+    revisions.sort_by_key(|a| std::cmp::Reverse(playwright_revision(a)));
+    revisions.iter().find_map(|dir| playwright_chrome_exe(dir))
+}
+
+/// The arguments for a headless launch, as a plain list so the flags a launch asks Chrome for can
+/// be unit-tested.
+///
+/// `--enable-unsafe-swiftshader` re-enables Chrome's *software* WebGL fallback, which M122 turned
+/// off by default: where the GPU process cannot start (a GPU-less CI runner, an ARM board), the
+/// page otherwise gets neither WebGPU nor WebGL2 and the app refuses to begin
+/// (`docs/assessment/BROWSER_VALIDATION.md` §5). A real GPU is still preferred, so this is a
+/// fallback, not a forcing flag such as `--use-gl=swiftshader` — the GPU path is unchanged.
+fn chrome_launch_args(profile: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--headless=new".to_string(),
+        format!("--user-data-dir={}", profile.display()),
+        "--remote-debugging-port=0".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        "--enable-unsafe-swiftshader".to_string(),
+        "about:blank".to_string(),
+    ];
+    // Linux CI runners don't allow Chrome's sandbox; the browser only opens this test's pages.
+    if cfg!(target_os = "linux") {
+        args.push("--no-sandbox".to_string());
+    }
+    args
 }
 
 struct Chrome {
@@ -1707,15 +1794,7 @@ struct Chrome {
 impl Chrome {
     fn launch(exe: &Path, profile: &Path) -> Result<Chrome, String> {
         let mut c = Command::new(exe);
-        c.arg("--headless=new")
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "about:blank"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Linux CI runners don't allow Chrome's sandbox; the browser only opens this test's pages.
-        if cfg!(target_os = "linux") {
-            c.arg("--no-sandbox");
-        }
+        c.args(chrome_launch_args(profile)).stdout(Stdio::null()).stderr(Stdio::null());
         let child = c.spawn().map_err(|e| format!("{}: {e}", exe.display()))?;
         Ok(Chrome { child, profile: profile.to_path_buf() })
     }
@@ -1928,5 +2007,56 @@ mod tests {
     fn mark_tags_the_html_element() {
         assert_eq!(mark("<!DOCTYPE html>\n<html lang=\"en\">", "v2").ok().as_deref(), Some("<!DOCTYPE html>\n<html data-build=\"v2\" lang=\"en\">"));
         assert!(mark("<body>", "v1").is_err());
+    }
+
+    /// A uniquely-named temporary directory for one test: the shared `TempDir` names by process id,
+    /// which tests running in parallel in one process would collide on.
+    fn test_temp_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let dir =
+            std::env::temp_dir().join(format!("solidcraft-chrome-discovery-{}-{name}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::SeqCst)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create a temp dir for the test");
+        dir
+    }
+
+    #[test]
+    fn the_launch_asks_for_the_software_webgl_fallback() {
+        let args = chrome_launch_args(Path::new("/tmp/solidcraft-profile"));
+        let has = |flag: &str| args.iter().any(|a| a == flag);
+        // Without it a GPU-less host gets no WebGL2 and the app refuses to start
+        // (docs/assessment/BROWSER_VALIDATION.md §5).
+        assert!(has("--enable-unsafe-swiftshader"), "{args:?}");
+        // A fallback, not a forcing flag: those would change the GPU path.
+        assert!(!has("--use-gl=swiftshader") && !has("--use-angle=swiftshader") && !has("--disable-gpu"), "{args:?}");
+        // The rest of the launch is unchanged.
+        assert!(has("--headless=new") && has("--remote-debugging-port=0") && has("--no-first-run"), "{args:?}");
+        assert!(args.iter().any(|a| a.starts_with("--user-data-dir=")), "{args:?}");
+        assert!(has("about:blank"), "{args:?}");
+    }
+
+    #[test]
+    fn the_playwright_cache_yields_its_newest_chromium() {
+        let dir = test_temp_dir("newest");
+        let cache = dir.join("ms-playwright");
+        // Two installed revisions; the newest must win, whatever order the directory lists them in.
+        for revision in ["chromium-999", "chromium-1255"] {
+            let exe = playwright_chrome_exe_path(&cache.join(revision));
+            std::fs::create_dir_all(exe.parent().expect("a parent")).expect("create the fixture dirs");
+            std::fs::write(&exe, b"#!/bin/sh\nexit 0\n").expect("write the fixture chrome");
+        }
+        let found = find_chrome_in_playwright_cache(&cache).expect("a chromium in the cache");
+        assert!(found.is_file(), "{found:?}");
+        assert!(found.starts_with(cache.join("chromium-1255")), "expected the newest revision, got {found:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_missing_or_empty_playwright_cache_is_not_an_error() {
+        let dir = test_temp_dir("empty");
+        assert!(find_chrome_in_playwright_cache(&dir).is_none(), "an empty cache holds no chrome");
+        assert!(find_chrome_in_playwright_cache(&dir.join("no-such")).is_none(), "a missing cache holds no chrome");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

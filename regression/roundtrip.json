@@ -1,0 +1,9 @@
+{
+  "description": "STEP round-trip half of the M1 regression asset: import the STEP exported by mechanical_workflow.json into a fresh design and measure it. regression/run.py runs this from the same temporary folder, so `test-plate.step` resolves to the file the workflow just wrote. The re-imported volume must match the pre-export volume to ~14 significant digits (SolidCraft's STEP reader keeps analytic B-rep as exact records, so the round-trip is lossless).",
+  "commands": [
+    {"command": "file.new", "params": {"name": "Re-imported plate"}},
+    {"command": "file.insert_step", "params": {"path": "test-plate.step"}},
+    {"command": "document.inspect", "params": {"measure": true}},
+    {"command": "document.inspect", "params": {"timeline": true}}
+  ]
+}

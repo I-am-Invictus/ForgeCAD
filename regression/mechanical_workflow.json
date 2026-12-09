@@ -1,0 +1,40 @@
+{
+  "description": "M1 mechanical workflow regression asset: an 80 x 50 x 8 mm plate, R5 corner fillets on the four vertical edges, one 6 mm through-hole, a circular pattern of 4 holes, a thickness edit 8 -> 12 mm with downstream recompute, then STEP export. Mirrors docs/assessment/MECHANICAL_WORKFLOW_TEST.md step for step; the `document.inspect {measure:true}` steps after each feature are checkpoints whose volumes regression/expected.json asserts, so one `solidcraft-cli run --results` verifies the whole analytic series. Run it through regression/run.py (it runs from a temporary folder so the exported STEP never lands in the repo).",
+  "commands": [
+    {"command": "file.new", "params": {"name": "Test plate"}},
+
+    {"command": "parameters.add", "params": {"name": "thickness", "expression": "8", "unit": "mm"}},
+    {"command": "parameters.add", "params": {"name": "width", "expression": "80", "unit": "mm"}},
+    {"command": "parameters.add", "params": {"name": "height", "expression": "50", "unit": "mm"}},
+
+    {"command": "sketch.create", "params": {"plane": "XY"}},
+    {"command": "sketch.draw.dimensioned", "params": {
+      "command": "sketch.rectangle.center",
+      "params": {"center": [0, 0], "corner": [40, 25]},
+      "dimensions": {"width": "width", "height": "height"},
+      "locate": true
+    }},
+    {"command": "sketch.solve", "params": {}},
+
+    {"command": "solid.extrude", "params": {"distance": "thickness", "direction": "positive"}},
+    {"command": "document.inspect", "params": {"measure": true}},
+
+    {"command": "solid.fillet", "params": {
+      "edges": [[40, 25, 4], [40, -25, 4], [-40, 25, 4], [-40, -25, 4]],
+      "radius": 5
+    }},
+    {"command": "document.inspect", "params": {"measure": true}},
+
+    {"command": "solid.hole", "params": {"position": [15, 0, 8], "diameter": 6}},
+    {"command": "document.inspect", "params": {"measure": true}},
+
+    {"command": "solid.pattern.circular", "params": {"features": ["Hole1"], "axis": "Z", "count": 4, "angle": 360}},
+    {"command": "document.inspect", "params": {"measure": true}},
+
+    {"command": "parameters.change", "params": {"name": "thickness", "expression": "12 mm"}},
+    {"command": "document.inspect", "params": {"measure": true}},
+
+    {"command": "document.inspect", "params": {"timeline": true}},
+    {"command": "file.export_step", "params": {"path": "test-plate.step"}}
+  ]
+}
