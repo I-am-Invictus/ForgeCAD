@@ -237,6 +237,7 @@ jobs:
           solidcore=false
           python=false
           typescript=false
+          regression=false
           full=true
           packages=
           queue_tested=false
@@ -317,6 +318,13 @@ jobs:
           # command schemas its bindings are generated from.
           typescript_paths() {
             if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+          }
+          # Whether the NUL-separated paths in $1 reach the M1 mechanical workflow regression
+          # (regression/): its runner, the recipe and the expected results. Pull requests and merge
+          # groups share it; a change to the harness turns the reference tests back on for a pull
+          # request, which the fast lane otherwise keeps off.
+          regression_paths() {
+            if grep -qz '^regression/' "$1"; then regression=true; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
@@ -431,6 +439,7 @@ jobs:
               solidcore_paths "$RUNNER_TEMP/ci-paths"
               python_paths "$RUNNER_TEMP/ci-paths"
               typescript_paths "$RUNNER_TEMP/ci-paths"
+              regression_paths "$RUNNER_TEMP/ci-paths"
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
@@ -464,6 +473,7 @@ jobs:
             solidcore_paths "$RUNNER_TEMP/ci-paths"
             python_paths "$RUNNER_TEMP/ci-paths"
             typescript_paths "$RUNNER_TEMP/ci-paths"
+            regression_paths "$RUNNER_TEMP/ci-paths"
             # Pull requests build and test the touched packages and their dependents; nothing
             # selected means no code changed.
             select_packages "$RUNNER_TEMP/ci-paths"
@@ -481,6 +491,9 @@ jobs:
           # in about 7,900 runner-minutes, and the reference tests never were.
           doctests=$native
           if [ "$EVENT_NAME" = pull_request ]; then windows=false; oracle=false; doctests=false; fi
+          # A change to the regression harness runs the reference tests even on a pull request: the
+          # fast lane skips them to stay quick, but a PR editing regression/ is testing them.
+          if [ "$regression" = true ]; then oracle=true; fi
           # Until a maintainer adds approved-for-ci, a pull request gets a quick compile instead of
           # Clippy, the tests and the doc tests.
           quick=false
@@ -1488,6 +1501,14 @@ jobs:
       - name: Replay tests/oracle and compare with expected.json
         if: needs.changes.outputs.oracle == 'true'
         run: cargo xtask oracle --cli "${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
+      # The regression/ asset (docs/development/testing/TEST_STRATEGY.md §5.3): the mechanical
+      # workflow through the CLI built above, asserted against the analytic volumes, the clean
+      # timeline and the STEP round-trip. It rides this merge-queue/main lane; `changes` keeps
+      # `oracle` on there and turns it back on for a pull request that edits regression/ itself.
+      # The job fails when any check fails.
+      - name: M1 mechanical workflow regression
+        if: needs.changes.outputs.oracle == 'true'
+        run: SOLIDCRAFT_CLI="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli" python3 -I regression/run.py
       - name: Python client tests
         if: needs.changes.outputs.python == 'true' && needs.changes.outputs.native != 'true'
         run: scripts/ci/python-client.sh "${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
