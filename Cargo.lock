@@ -7293,6 +7293,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-workspace"
+version = "0.58.3"
+dependencies = [
+ "serde",
+ "serde_json",
+ "solidcraft-geom",
+ "thiserror 2.0.21",
+ "web-time",
+]
+
+[[package]]
 name = "spade"
 version = "2.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

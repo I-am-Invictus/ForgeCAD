@@ -1,0 +1,18 @@
+[package]
+name = "solidcraft-workspace"
+description = "SolidCraft workspaces: the manifest that groups a project's Part Studios, assemblies and drawings — member identities, display names and paths — without holding or rewriting the designs themselves"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The id text form every SolidCraft file writes ids in (`solidcraft_geom::ids`).
+solidcraft-geom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# The browser-safe clock the document crate's ids use (std's panics on wasm32-unknown-unknown).
+web-time = { workspace = true }
