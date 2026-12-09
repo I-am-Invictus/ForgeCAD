@@ -36,6 +36,8 @@ solidcraft-feature-forms = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-format = { workspace = true }
+# The workspace manifest a `.scwks` container carries (`src/design/workspace.rs`).
+solidcraft-workspace = { workspace = true }
 # Signed provenance records in a design container (`src/design/provenance.rs`).
 ciborium = { workspace = true }
 serde_bytes = { workspace = true }

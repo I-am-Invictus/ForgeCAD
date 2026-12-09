@@ -13,6 +13,7 @@ mod native_cache;
 mod provenance;
 mod text;
 mod thumbnail;
+mod workspace;
 pub use drawing::{FileKind, file_kind, read_drawing, read_drawing_file, write_drawing_container};
 pub use import_cache::ImportCache;
 pub use native_cache::{CacheStanding, read_design_geometry, take_last_cache_partial, take_last_cache_refusal};
@@ -22,6 +23,7 @@ pub use provenance::{
 };
 pub use text::{design_text, large_file_text};
 pub use thumbnail::{THUMBNAIL_SIZE, read_design_thumbnail, read_design_thumbnail_file};
+pub use workspace::{read_workspace, read_workspace_file, save_workspace_file, write_workspace};
 
 use serde_json::{Map, Value, json};
 use solidcraft_doc::{Document, FeatureKind, MeshData};
@@ -1808,8 +1810,14 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 /// [`read_document`] with at most `record_bodies` bodies in the import records parts it keeps
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
-    if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+    match drawing::container_kind(reader)? {
+        FileKind::Drawing => {
+            return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        }
+        FileKind::Workspace => {
+            return Err(IoError::Invalid("this file is a SolidCraft workspace, not a design: open it as a workspace".into()));
+        }
+        FileKind::Design => {}
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;

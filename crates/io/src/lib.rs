@@ -82,6 +82,9 @@ pub use design::read_design_with_model;
 pub use design::read_drawing;
 pub use design::read_drawing_file;
 pub use design::read_recovery_container;
+pub use design::read_workspace;
+pub use design::read_workspace_file;
+pub use design::save_workspace_file;
 pub use design::saved_model_level;
 pub use design::take_last_cache_partial;
 pub use design::take_last_cache_refusal;
@@ -96,6 +99,7 @@ pub use design::write_design_container_with_provenance;
 pub use design::write_design_container_with_thumbnail;
 pub use design::write_drawing_container;
 pub use design::write_recovery_container;
+pub use design::write_workspace;
 pub use design::written_design_provenance_chain;
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
@@ -385,6 +389,15 @@ pub const DRAWING_EXT: &str = "scdwg";
 /// Is this a drawing file name (`.scdwg`, any case)?
 pub fn is_drawing_path(path: &str) -> bool {
     std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(DRAWING_EXT))
+}
+
+/// Workspace file extension: a workspace is the manifest that groups a project's Part Studios,
+/// assemblies and drawings into one openable file. Short and plain, as [`DRAWING_EXT`].
+pub const WORKSPACE_EXT: &str = "scwks";
+
+/// Is this a workspace file name (`.scwks`, any case)?
+pub fn is_workspace_path(path: &str) -> bool {
+    std::path::Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case(WORKSPACE_EXT))
 }
 
 /// Drawing template file extension (`drawing.template.save`): a drawing container holding the

@@ -1,0 +1,14 @@
+{
+  "source": "analytic",
+  "method": "The 1A-T2 build wrote this container with write_workspace from a Workspace of three members, one of each kind, with member ids from a seeded id source. Reading it back returns the same manifest, and saving it again writes the same bytes, so every member id, kind, name and path survives a save/load unchanged.",
+  "fixture": "manifests/full.scwks",
+  "opens": true,
+  "member_count": 3,
+  "members": [
+    { "id": "bvnsj4rqypvmn", "kind": "part_studio", "name": "Bracket", "path": "bracket.sc" },
+    { "id": "2hvz36es6dw83", "kind": "assembly", "name": "Frame", "path": "frame.scasm" },
+    { "id": "4emk7aw9gz7tj", "kind": "drawing", "name": "Sheet 1", "path": null }
+  ],
+  "active": "2hvz36es6dw83",
+  "round_trip": "byte-identical"
+}

@@ -6817,6 +6817,7 @@ dependencies = [
  "solidcraft-profile",
  "solidcraft-sketch",
  "solidcraft-testkit",
+ "solidcraft-workspace",
  "sysinfo",
  "tempfile",
  "thiserror 2.0.21",

@@ -31,7 +31,7 @@ pub mod metadata;
 pub mod workspace;
 
 pub use metadata::Metadata;
-pub use workspace::{MAX_MANIFEST_BYTES, MAX_MEMBERS, MAX_NAME_BYTES, Member, MemberKind, Workspace};
+pub use workspace::{FORMAT_V1, MAX_MANIFEST_BYTES, MAX_MEMBERS, MAX_NAME_BYTES, Member, MemberKind, Workspace};
 
 /// What makes a workspace unusable: a rule [`Workspace::validate`] or a member addition refused.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

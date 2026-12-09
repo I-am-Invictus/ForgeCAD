@@ -1,0 +1,27 @@
+{
+  "source": "analytic",
+  "method": "Each fixture is a valid workspace container damaged in exactly one way. The reader refuses each with a clear error and never panics.",
+  "opens": false,
+  "fixtures": [
+    {
+      "fixture": "manifests/corrupt-truncated.scwks",
+      "damage": "the ZIP directory is cut in half",
+      "refused_by": "the container reader, on the truncated archive"
+    },
+    {
+      "fixture": "manifests/corrupt-unknown-field.scwks",
+      "damage": "workspace.json carries an `unexpected` field",
+      "refused_by": "the manifest's deny-unknown-fields rule"
+    },
+    {
+      "fixture": "manifests/corrupt-duplicate-id.scwks",
+      "damage": "two members share one id",
+      "refused_by": "the manifest's unique-member-id rule"
+    },
+    {
+      "fixture": "manifests/corrupt-traversal.scwks",
+      "damage": "an archive entry is named `../evil`",
+      "refused_by": "the container reader, on the entry that climbs out of the container"
+    }
+  ]
+}

@@ -18,16 +18,17 @@ inventing new ones:
 The design sources are `WORKSPACE_ARCHITECTURE.md` §3.3 (data model) and §3.4
 (the `.scwks` format), and `WORKSPACE_TEST_STRATEGY.md`.
 
-## Status: scaffold, nothing runs yet
+## Status: the manifests and expected have landed
 
-The workspace layer is at **Phase 1A-T1** — the data model only
-(`crates/workspace/`: `Workspace`, `Member`, `MemberKind`, ids, validation,
-serde). There is **no file format family, no io reader and no `workspace.*`
-command yet** (those are 1A-T2 and 1A-T4). So no fixture in this directory can
-run today; this README establishes the structure and the conventions now so the
-first fixtures land consistent and the corpus does not fragment. See *What lands
-where* below. Do not add a fixture here that cannot be run by a command this
-tree actually has.
+The workspace layer is at **Phase 1A-T2** — the data model (`crates/workspace/`)
+and the `.scwks` io reader (`crates/io/src/design/workspace.rs`). The
+`manifests/*.scwks` and `expected/*.json` here are committed, and the io crate's
+test `the_committed_fixtures_open_and_the_corrupt_ones_are_refused` opens the two
+valid ones and refuses the four corrupted ones on every run, so a later build that
+could not read them fails here rather than silently losing a user's workspace. The
+`workspace.*` commands and the recipe runner are still ahead (1A-T4), so
+`recipes/` stays empty and no recipe can run yet. Do not add a recipe here that
+cannot be run by a command this tree actually has.
 
 ## The three fixture classes
 
@@ -117,6 +118,15 @@ Every manifest fixture is **era-versioned** and **never regenerated** with a
 newer build (class 2): it is written once, by the build that introduced the
 format, and a later build must open it as-is.
 
+The two valid manifests were written once by the 1A-T2 build, and the four
+corrupted ones are that same container damaged in one way each. The generator is
+an `#[ignore]`d test, never run in CI, so a newer build opens these as-is and
+never overwrites them:
+
+```sh
+cargo test -p solidcraft-io --lib generate_the_committed_workspace_fixtures -- --ignored
+```
+
 ## `expected/` — measured expectations
 
 One `expected/*.json` per recipe (or per manifest case), mirroring the oracle's
@@ -147,7 +157,7 @@ format is `solidcraft-workspace/1`; the first format change lands in the crate's
 
 | Phase | Adds here |
 |---|---|
-| 1A-T3 (io reader) | the minimal + full + corrupted `manifests/*.scwks`, and the round-trip / refusal `expected/` |
+| 1A-T2/T3 (io reader) — **landed** | the minimal + full + corrupted `manifests/*.scwks`, and the round-trip / refusal `expected/` |
 | 1A-T4 (`workspace.*` commands) | the `recipes/` for new/add/save/open/list/check, with their `expected/` |
 | 1B (UI) | a UI scenario for the tree/open/save flow (that lives in `crates/ui-egui/tests/scenarios/`, not here) |
 | 1C (references) | the two-design stale-reference recipe and its 6000→8000 mm³ `expected/` |
@@ -155,8 +165,10 @@ format is `solidcraft-workspace/1`; the first format change lands in the crate's
 
 ## Running them
 
-Once 1A-T3/T4 exist, a recipe runs headlessly with
-`solidcraft-cli run tests/workspace/recipes/NN-*.json`, and the corpus is wired
-into the merge-queue/main lane (not the per-commit fast lane) per strategy §7.3.
-Until then this directory is a contract, not a suite: it states what the
-fixtures will be and the rules they follow, and nothing here claims a pass.
+The `manifests/*.scwks` fixtures are already exercised on every build by the io
+crate's test `the_committed_fixtures_open_and_the_corrupt_ones_are_refused`, so a
+regression in the reader fails here. Once 1A-T4 exists, a recipe runs headlessly
+with `solidcraft-cli run tests/workspace/recipes/NN-*.json`, and the corpus is
+wired into the merge-queue/main lane (not the per-commit fast lane) per strategy
+§7.3. Until then `recipes/` stays a contract, not a suite: it states what the
+recipes will be and the rules they follow, and nothing there claims a pass.

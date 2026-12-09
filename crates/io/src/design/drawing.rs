@@ -40,6 +40,7 @@ const FOLDER: &str = "drawings/";
 pub enum FileKind {
     Design,
     Drawing,
+    Workspace,
 }
 
 /// Which kind of file `bytes` are, from the container's `container.json` or the JSON's `format`.
@@ -65,6 +66,7 @@ pub(super) fn container_kind<R: Read + Seek>(reader: &mut PackageReader<R>) -> R
     match container.get("content") {
         None => Ok(FileKind::Design),
         Some(Value::String(content)) if content == DRAWING_CONTENT => Ok(FileKind::Drawing),
+        Some(Value::String(content)) if content == super::workspace::WORKSPACE_CONTENT => Ok(FileKind::Workspace),
         // A later kind of content that still holds a design opens as one.
         Some(_) if reader.has_part("document.json") => Ok(FileKind::Design),
         Some(other) => Err(invalid(format!("it holds {other}, which this version doesn't know: update SolidCraft to open it"))),
@@ -109,8 +111,14 @@ pub fn read_drawing_file(path: &str) -> Result<Drawing> {
 
 fn read_container<R: Read + Seek>(source: R) -> Result<Drawing> {
     let mut reader = PackageReader::new(source)?;
-    if container_kind(&mut reader)? == FileKind::Design {
-        return Err(IoError::Invalid("this file is a SolidCraft design, not a drawing: open it as a design".into()));
+    match container_kind(&mut reader)? {
+        FileKind::Design => {
+            return Err(IoError::Invalid("this file is a SolidCraft design, not a drawing: open it as a design".into()));
+        }
+        FileKind::Workspace => {
+            return Err(IoError::Invalid("this file is a SolidCraft workspace, not a drawing: open it as a workspace".into()));
+        }
+        FileKind::Drawing => {}
     }
     if reader.has_part("document.json") {
         return Err(invalid("a drawing container also holds a design's document.json"));

@@ -23,10 +23,10 @@ pub const MAX_NAME_BYTES: usize = 256;
 /// reader enforces this bound before it deserializes (milestone M2 phase 1A-T3).
 pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
 
-/// The format the first workspace files carry. The format family that computes and upgrades this
-/// number arrives with the container work (milestone M2 phase 1A-T2); until then it is a
-/// constant here.
-const FORMAT_V1: &str = "solidcraft-workspace/1";
+/// The workspace format this build writes and reads: `solidcraft-workspace/1`. A manifest carries
+/// it in its `format`; the io reader accepts exactly this and refuses any other, and the versioning
+/// and upgrade machinery is a later task (milestone M2 phase 1A-T2).
+pub const FORMAT_V1: &str = "solidcraft-workspace/1";
 
 /// What kind of file a member is. The kind is a workspace's grouping, not a new file kind: a
 /// Part Studio and an assembly are both designs, a drawing is a drawing file.
