@@ -1,0 +1,80 @@
+{
+  "en": {
+    "cmd.workspace.new": "New Workspace",
+    "cmd.workspace.open": "Open Workspace",
+    "cmd.workspace.list": "List Workspace Members",
+    "cmd.workspace.save": "Save Workspace",
+    "cmd.workspace.save_as": "Save Workspace As",
+    "cmd.workspace.check": "Check Workspace",
+    "cmd.workspace.add_member": "Add Workspace Member",
+    "cmd.workspace.remove_member": "Remove Workspace Member",
+    "cmd.workspace.rename_member": "Rename Workspace Member",
+    "cmd.workspace.reorder_member": "Reorder Workspace Member",
+    "cmd.workspace.set_active": "Set Active Workspace Member"
+  },
+  "ar": {
+    "cmd.workspace.new": "مساحة عمل جديدة",
+    "cmd.workspace.open": "فتح مساحة عمل",
+    "cmd.workspace.list": "عرض أعضاء مساحة العمل",
+    "cmd.workspace.save": "حفظ مساحة العمل",
+    "cmd.workspace.save_as": "حفظ مساحة العمل باسم",
+    "cmd.workspace.check": "فحص مساحة العمل",
+    "cmd.workspace.add_member": "إضافة عضو إلى مساحة العمل",
+    "cmd.workspace.remove_member": "إزالة عضو من مساحة العمل",
+    "cmd.workspace.rename_member": "إعادة تسمية عضو مساحة العمل",
+    "cmd.workspace.reorder_member": "إعادة ترتيب عضو مساحة العمل",
+    "cmd.workspace.set_active": "تعيين عضو مساحة العمل النشط"
+  },
+  "he": {
+    "cmd.workspace.new": "סביבת עבודה חדשה",
+    "cmd.workspace.open": "פתיחת סביבת עבודה",
+    "cmd.workspace.list": "הצגת חברי סביבת העבודה",
+    "cmd.workspace.save": "שמירת סביבת העבודה",
+    "cmd.workspace.save_as": "שמירת סביבת העבודה בשם",
+    "cmd.workspace.check": "בדיקת סביבת העבודה",
+    "cmd.workspace.add_member": "הוספת חבר לסביבת העבודה",
+    "cmd.workspace.remove_member": "הסרת חבר מסביבת העבודה",
+    "cmd.workspace.rename_member": "שינוי שם חבר בסביבת העבודה",
+    "cmd.workspace.reorder_member": "שינוי סדר חבר בסביבת העבודה",
+    "cmd.workspace.set_active": "הגדרת חבר פעיל בסביבת העבודה"
+  },
+  "ja": {
+    "cmd.workspace.new": "新規ワークスペース",
+    "cmd.workspace.open": "ワークスペースを開く",
+    "cmd.workspace.list": "ワークスペースメンバー一覧",
+    "cmd.workspace.save": "ワークスペースを保存",
+    "cmd.workspace.save_as": "ワークスペースを名前を付けて保存",
+    "cmd.workspace.check": "ワークスペースを確認",
+    "cmd.workspace.add_member": "ワークスペースメンバーを追加",
+    "cmd.workspace.remove_member": "ワークスペースメンバーを削除",
+    "cmd.workspace.rename_member": "ワークスペースメンバーの名前を変更",
+    "cmd.workspace.reorder_member": "ワークスペースメンバーを並べ替え",
+    "cmd.workspace.set_active": "アクティブなワークスペースメンバーを設定"
+  },
+  "vi": {
+    "cmd.workspace.new": "Không gian làm việc mới",
+    "cmd.workspace.open": "Mở không gian làm việc",
+    "cmd.workspace.list": "Liệt kê thành viên không gian làm việc",
+    "cmd.workspace.save": "Lưu không gian làm việc",
+    "cmd.workspace.save_as": "Lưu không gian làm việc thành",
+    "cmd.workspace.check": "Kiểm tra không gian làm việc",
+    "cmd.workspace.add_member": "Thêm thành viên vào không gian làm việc",
+    "cmd.workspace.remove_member": "Xóa thành viên khỏi không gian làm việc",
+    "cmd.workspace.rename_member": "Đổi tên thành viên không gian làm việc",
+    "cmd.workspace.reorder_member": "Sắp xếp lại thành viên không gian làm việc",
+    "cmd.workspace.set_active": "Đặt thành viên không gian làm việc đang hoạt động"
+  },
+  "zh": {
+    "cmd.workspace.new": "新建工作区",
+    "cmd.workspace.open": "打开工作区",
+    "cmd.workspace.list": "列出工作区成员",
+    "cmd.workspace.save": "保存工作区",
+    "cmd.workspace.save_as": "工作区另存为",
+    "cmd.workspace.check": "检查工作区",
+    "cmd.workspace.add_member": "添加工作区成员",
+    "cmd.workspace.remove_member": "移除工作区成员",
+    "cmd.workspace.rename_member": "重命名工作区成员",
+    "cmd.workspace.reorder_member": "重新排列工作区成员",
+    "cmd.workspace.set_active": "设置活动工作区成员"
+  }
+}

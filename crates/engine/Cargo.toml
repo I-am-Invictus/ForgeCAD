@@ -101,6 +101,8 @@ solidcraft-feature-cam = { workspace = true }
 solidcraft-doc = { workspace = true }
 solidcraft-dynamics = { workspace = true }
 solidcraft-io = { workspace = true }
+# the workspace manifest model the headless workspace.* commands read and write (src/cmd/workspace.rs)
+solidcraft-workspace = { workspace = true }
 # Palette-role SVG validation shared with the UI icon renderer.
 solidcraft-icon-svg = { workspace = true }
 solidcraft-render = { workspace = true }

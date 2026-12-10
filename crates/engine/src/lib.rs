@@ -134,6 +134,7 @@ pub use solidcraft_kernel as kernel;
 pub use solidcraft_profile as profile;
 pub use solidcraft_render as render;
 pub use solidcraft_sketch as sketch;
+pub use solidcraft_workspace as workspace;
 pub use view_context::ViewContext;
 pub use view_context::ViewDescriptor;
 

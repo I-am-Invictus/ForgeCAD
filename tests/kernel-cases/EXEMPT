@@ -837,6 +837,17 @@ weld.size_up_to                   a fillet's size up to a picked edge, face or v
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
+workspace.add_member              workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.check                   workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.list                    workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.new                     workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.open                    workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.remove_member           workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.rename_member           workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.reorder_member          workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.save                    workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.save_as                 workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
+workspace.set_active              workspace manifest: no geometry, tested in crates/engine/src/cmd/workspace.rs
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the
 # pull request that gives one a case in solidcore's corpus or a test moves its line to the section

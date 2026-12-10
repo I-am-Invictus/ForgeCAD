@@ -424,6 +424,7 @@ mod view_navigation;
 mod view_pick;
 mod weld;
 mod where_used;
+mod workspace;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -919,6 +920,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_ui::COMMANDS.iter());
     v.extend(render::COMMANDS.iter());
     v.extend(render_ui::COMMANDS.iter());
+    v.extend(workspace::COMMANDS.iter());
     v
 }
 

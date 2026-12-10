@@ -1609,6 +1609,7 @@ fn hostile_params_never_panic() {
         "axis",
         "b",
         "base",
+        "before",
         "bodies",
         "body",
         "body_name",
@@ -1658,6 +1659,7 @@ fn hostile_params_never_panic() {
         "favorites",
         "feature",
         "features",
+        "file",
         "filter",
         "fixed",
         "format",
@@ -1698,6 +1700,7 @@ fn hostile_params_never_panic() {
         "names",
         "near",
         "new_name",
+        "new_path",
         "next_pair",
         "offset",
         "operation",
@@ -1827,6 +1830,7 @@ fn hostile_params_never_panic() {
                                 if k == "path"
                                     && (id.starts_with("parameters.")
                                         || id == "timeline.export_script"
+                                        || id == "workspace.new"
                                         || matches!(
                                             id,
                                             "file.export_3mf"
@@ -1840,7 +1844,10 @@ fn hostile_params_never_panic() {
                                                 | "file.export_urdf_options"
                                         ))
                                 {
-                                    continue; // parameter, script, export and package files: covered by their own tests (no stray files)
+                                    continue; // parameter, script, export, package and workspace files: covered by their own tests (no stray files)
+                                }
+                                if id == "diagnostics.profile" && k == "trace" {
+                                    continue; // the profile's trace file: covered by its own test (no stray files)
                                 }
                                 let mut s = copy_with_history(&start);
                                 let p = json!({ k: v.clone() });

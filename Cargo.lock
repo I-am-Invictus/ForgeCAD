@@ -6517,6 +6517,7 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-viewport",
  "solidcraft-views",
+ "solidcraft-workspace",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
