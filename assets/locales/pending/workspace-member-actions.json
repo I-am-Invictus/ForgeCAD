@@ -1,0 +1,62 @@
+{
+  "en": {
+    "ui.workspace_add_existing": "Add Existing Design…",
+    "ui.workspace_add_member": "Add member",
+    "ui.workspace_member_remove": "Remove",
+    "ui.workspace_member_remove_note": "Removing {name} does not delete its design file: the file stays on disk, and you can add it to the workspace again.",
+    "ui.workspace_member_remove_title": "Remove {name} from the workspace?",
+    "ui.workspace_new_assembly": "New Assembly",
+    "ui.workspace_new_part_studio": "New Part Studio",
+    "ui.workspace_set_active": "Set Active"
+  },
+  "ar": {
+    "ui.workspace_add_existing": "إضافة تصميم موجود…",
+    "ui.workspace_add_member": "إضافة عضو",
+    "ui.workspace_member_remove": "إزالة",
+    "ui.workspace_member_remove_note": "لا تؤدي إزالة {name} إلى حذف ملف التصميم: يبقى الملف على القرص ويمكن إضافته إلى مساحة العمل مجددًا.",
+    "ui.workspace_member_remove_title": "إزالة {name} من مساحة العمل؟",
+    "ui.workspace_new_assembly": "تجميع جديد",
+    "ui.workspace_new_part_studio": "استوديو أجزاء جديد",
+    "ui.workspace_set_active": "تعيين كنشط"
+  },
+  "he": {
+    "ui.workspace_add_existing": "הוספת עיצוב קיים…",
+    "ui.workspace_add_member": "הוספת חבר",
+    "ui.workspace_member_remove": "הסרה",
+    "ui.workspace_member_remove_note": "הסרת {name} אינה מוחקת את קובץ העיצוב: הקובץ נשאר על הדיסק וניתן להוסיף אותו שוב לסביבת העבודה.",
+    "ui.workspace_member_remove_title": "להסיר את {name} מסביבת העבודה?",
+    "ui.workspace_new_assembly": "הרכבה חדשה",
+    "ui.workspace_new_part_studio": "אולפן חלקים חדש",
+    "ui.workspace_set_active": "הגדר כפעיל"
+  },
+  "ja": {
+    "ui.workspace_add_existing": "既存のデザインを追加…",
+    "ui.workspace_add_member": "メンバーを追加",
+    "ui.workspace_member_remove": "削除",
+    "ui.workspace_member_remove_note": "{name}を削除してもデザインファイルは削除されません: ファイルはディスクに残り、ワークスペースに再度追加できます。",
+    "ui.workspace_member_remove_title": "{name}をワークスペースから削除しますか？",
+    "ui.workspace_new_assembly": "新しいアセンブリ",
+    "ui.workspace_new_part_studio": "新しいパートスタジオ",
+    "ui.workspace_set_active": "アクティブに設定"
+  },
+  "vi": {
+    "ui.workspace_add_existing": "Thêm thiết kế hiện có…",
+    "ui.workspace_add_member": "Thêm thành viên",
+    "ui.workspace_member_remove": "Xóa",
+    "ui.workspace_member_remove_note": "Xóa {name} không xóa tệp thiết kế: tệp vẫn nằm trên đĩa và có thể được thêm lại vào không gian làm việc.",
+    "ui.workspace_member_remove_title": "Xóa {name} khỏi không gian làm việc?",
+    "ui.workspace_new_assembly": "Kết cấu mới",
+    "ui.workspace_new_part_studio": "Xưởng chi tiết mới",
+    "ui.workspace_set_active": "Đặt làm hoạt động"
+  },
+  "zh": {
+    "ui.workspace_add_existing": "添加现有设计…",
+    "ui.workspace_add_member": "添加成员",
+    "ui.workspace_member_remove": "移除",
+    "ui.workspace_member_remove_note": "移除{name}不会删除其设计文件：文件仍保留在磁盘上，可以再次添加到工作区。",
+    "ui.workspace_member_remove_title": "将{name}从工作区中移除？",
+    "ui.workspace_new_assembly": "新建装配体",
+    "ui.workspace_new_part_studio": "新建零件工作室",
+    "ui.workspace_set_active": "设为活动"
+  }
+}

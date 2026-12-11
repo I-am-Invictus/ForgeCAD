@@ -395,6 +395,7 @@ pub mod save_job;
 mod scale_bar;
 pub mod scenario;
 pub(crate) mod scene_palette;
+pub mod scwks;
 pub mod select_other;
 pub mod selection;
 pub(crate) mod selection_mode;
@@ -1386,6 +1387,9 @@ pub struct SolveApp {
     pub(crate) portable_prefs: std::sync::Mutex<Option<PortablePrefs>>,
     /// The other open designs (tabs).
     pub docs: documents::Documents,
+    /// The workspace open in the window, if any: its manifest beside the tabs and the active
+    /// member. The engine holds no workspace state; the window orchestrates it ([`scwks`]).
+    pub scwks: Option<scwks::OpenWorkspace>,
     /// Where the control channel's design events go ([`control::publish_design`]): the shared
     /// channel, or a test's own.
     pub(crate) design_watch: &'static control::DocumentWatch,
@@ -1703,6 +1707,7 @@ impl SolveApp {
             open_meshing_next: false,
             frame_watch: Default::default(),
             docs: documents::Documents::default(),
+            scwks: None,
             design_watch: &control::DOCUMENT_WATCH,
             open_designs_seen: None,
             view_window_drag: view_window_drag::State::default(),
@@ -2264,6 +2269,45 @@ impl SolveApp {
         }
         if id == "file.save_all" {
             return save_job::run_save_all(self, &params);
+        }
+        // The window holds the open workspace and its member tabs; the engine reads the manifest and
+        // keeps no workspace state (`cmd/workspace.rs`). Opening a workspace is answered here, the
+        // way `document.list` and `document.activate` are: the manifest is read and held beside the
+        // tabs and the active member opened. `doc.open` on a workspace file opens the workspace, not
+        // a design — the engine's `doc.open` refuses a `.scwks`.
+        if id == "workspace.new" {
+            return scwks::new_workspace(self, &params);
+        }
+        if id == "workspace.open" {
+            let path = params.get("path").and_then(Value::as_str).ok_or_else(|| "workspace.open: missing `path`".to_string())?;
+            return scwks::OpenWorkspace::open(self, path, &params);
+        }
+        if id == "doc.open" && params.get("path").and_then(Value::as_str).is_some_and(solidcraft_engine::io::is_workspace_path) {
+            let path = params.get("path").and_then(Value::as_str).ok_or("doc.open: missing `path`")?;
+            return scwks::OpenWorkspace::open(self, path, &json!({"path": path}));
+        }
+        // The window orchestrates a workspace's save, Save As, member operations and close over the
+        // open member tabs; the engine's `workspace.*` commands are stateless file operations. These
+        // are answered here while a workspace is open, the way `workspace.open` is. `workspace.close`
+        // is window-only (the engine holds no such command). With no workspace open the save, Save As
+        // and member operations fall through to the engine's stateless commands.
+        if id == "workspace.close" {
+            return scwks::close_workspace(self, &params);
+        }
+        if self.scwks.is_some() {
+            let result = match id {
+                "workspace.save" => Some(scwks::save_workspace(self, &params)),
+                "workspace.save_as" => Some(scwks::save_workspace_as(self, &params)),
+                "workspace.add_member" => Some(scwks::add_member(self, &params)),
+                "workspace.remove_member" => Some(scwks::remove_member(self, &params)),
+                "workspace.rename_member" => Some(scwks::rename_member(self, &params)),
+                "workspace.reorder_member" => Some(scwks::reorder_member(self, &params)),
+                "workspace.set_active" => Some(scwks::set_active_member(self, &params)),
+                _ => None,
+            };
+            if let Some(result) = result {
+                return result;
+            }
         }
         // A tab showing its saved model while this build rebuilds the design: what would act on
         // it waits for the rebuild and runs then, in the order asked, instead of being refused.

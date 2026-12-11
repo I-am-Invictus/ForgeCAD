@@ -130,6 +130,12 @@ pub enum Target {
     Workspace,
     /// The workspace switcher's right-click: the options of the workspace it shows.
     WorkspaceOptions,
+    /// A member row in the open `.scwks` workspace's tree panel.
+    WorkspaceMember {
+        id: String,
+    },
+    /// The workspace tree panel's add-member button.
+    WorkspaceAdd,
     /// The view gizmo (axes or a custom body) at the viewport's corner.
     ViewGizmo,
     /// The Named Views folder, and one view (saved or standard) in it.
@@ -366,6 +372,9 @@ pub enum RenameWhat {
     Selection(String),
     Joint(u64),
     SavedSection(String),
+    /// A member of the open workspace, by member id: the rename is keyed by the member, not by the
+    /// design shown, so another tab leaves it valid while the workspace is open.
+    WorkspaceMember(String),
 }
 
 #[derive(Clone, Debug)]
@@ -796,6 +805,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
         Target::WorkspaceOptions => crate::workspace::options_items(app),
+        Target::WorkspaceMember { id } => crate::scwks::member_items(app, id),
+        Target::WorkspaceAdd => crate::scwks::add_member_items(app),
         Target::AppBar { id } => crate::app_bar_custom::items(app, id.as_deref()),
         Target::Quick => crate::quick_menu::items(app),
         Target::HistoryControls => crate::timeline::transport_items(app),
@@ -2859,6 +2870,50 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 crate::model_gdt::delete(app, id);
             }
         }
+        // The open workspace's member menu and add menu: every action runs the workspace's own
+        // lifecycle functions ([`crate::scwks`]), never a rule of the menu's own.
+        "ui.workspaceMemberOpen" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str)
+                && let Err(e) = crate::scwks::OpenWorkspace::open_member(app, id)
+            {
+                app.set_status(e, true);
+            }
+        }
+        "ui.workspaceMemberSetActive" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str)
+                && let Err(e) = crate::scwks::set_active_member(app, &json!({ "id": id }))
+            {
+                app.set_status(e, true);
+            }
+        }
+        "ui.workspaceMemberRename" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                start_rename(app, RenameWhat::WorkspaceMember(id.to_string()), at);
+            }
+        }
+        "ui.workspaceMemberRemove" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                crate::scwks::request_remove_member(app, id);
+            }
+        }
+        "ui.workspaceMemberMoveUp" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                crate::scwks::move_member(app, id, true);
+            }
+        }
+        "ui.workspaceMemberMoveDown" => {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                crate::scwks::move_member(app, id, false);
+            }
+        }
+        "ui.workspaceNewPartStudio" | "ui.workspaceNewAssembly" => {
+            if let Some(kind) = p.get("kind").and_then(Value::as_str) {
+                crate::scwks::add_member_default(app, kind);
+            }
+        }
+        "ui.workspaceAddExisting" => {
+            crate::scwks::add_existing_member(app);
+        }
         "ui.appBarCustomize" | "ui.appBarReset" => app.start(&item.id),
         "ui.repeat" => {
             app.repeat_last();
@@ -3226,6 +3281,9 @@ pub fn start_rename(app: &mut SolveApp, what: RenameWhat, at: Pos2) {
         RenameWhat::View(v) => v.clone(),
         RenameWhat::Selection(v) => v.clone(),
         RenameWhat::SavedSection(s) => s.clone(),
+        RenameWhat::WorkspaceMember(id) => {
+            app.scwks.as_ref().and_then(|w| w.members.iter().find(|m| m.id == *id)).map(|m| m.name.clone()).unwrap_or_default()
+        }
         RenameWhat::Joint(j) => doc.assembly.joints.iter().find(|x| x.id == *j).map(|x| x.name.clone()).unwrap_or_default(),
     };
     app.menu.rename = Some(Rename { what, text, at, focused: false, inline: false, inline_id: None, session: app.session.uid });
@@ -3274,6 +3332,9 @@ pub(crate) fn commit_rename(app: &mut SolveApp, r: &Rename) -> Result<(), String
         RenameWhat::Selection(v) => app.run("named_selection.rename", json!({ "selection": v, "name": name })).map(|_| ()),
         RenameWhat::SavedSection(s) => app.run("inspect.section.rename", json!({ "section": s, "name": name })).map(|_| ()),
         RenameWhat::Joint(j) => app.run("joint.edit", json!({ "joint": j, "name": name })).map(|_| ()),
+        // A member's rename is a manifest-only change: the design's own name and its file are
+        // untouched (§4.4). A refused name keeps the box open, as every rename's does.
+        RenameWhat::WorkspaceMember(id) => crate::scwks::rename_member(app, &json!({ "id": id, "name": name })).map(|_| ()),
     };
     // The command's own status line explains a refusal; the caller decides whether to keep the
     // editor open on it.
@@ -3667,6 +3728,9 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
+        // The open workspace's members, and its add button while a workspace is open.
+        Target::WorkspaceMember { id } => app.scwks.as_ref().is_some_and(|w| w.members.iter().any(|m| &m.id == id)),
+        Target::WorkspaceAdd => app.scwks.is_some(),
     };
     if found {
         return Ok(());

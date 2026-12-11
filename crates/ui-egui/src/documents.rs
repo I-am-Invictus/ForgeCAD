@@ -353,10 +353,13 @@ pub(crate) struct ViewRename {
 
 /// Give up a rename begun in another design than the one shown (another tab, a design closed,
 /// opened, started or imported): a refused name stays in its field only while its design is
-/// shown, and the same id in another design names something else.
+/// shown, and the same id in another design names something else. A workspace member's rename is
+/// keyed by the member, not by the design shown, and survives a tab switch while the workspace is
+/// open.
 pub(crate) fn give_up_renames_of_other_designs(app: &mut SolveApp) {
     let shown = app.session.uid;
-    if app.menu.rename.as_ref().is_some_and(|r| r.session != shown) {
+    let member_rename = matches!(app.menu.rename.as_ref().map(|r| &r.what), Some(crate::context_menu::RenameWhat::WorkspaceMember(_)));
+    if !member_rename && app.menu.rename.as_ref().is_some_and(|r| r.session != shown) {
         app.menu.rename = None;
     }
     if app.docs.view_rename.as_ref().is_some_and(|r| r.session != shown) {
@@ -403,6 +406,10 @@ fn finish_group(app: &mut SolveApp) {
         }
         app.docs.batch = None;
         crate::linked_source::update_changed(app);
+        // A grouped workspace close whose rows were all saved: the batch is spent, forget it.
+        if app.scwks.as_ref().is_some_and(|w| w.closing) {
+            crate::scwks::close_flow_finished(app);
+        }
     }
 }
 
@@ -2143,6 +2150,20 @@ pub(crate) fn session_at<'a>(app: &'a SolveApp, path: &str) -> Option<&'a Sessio
     app.docs.slots.iter().flatten().map(|s| &s.session).find(|s| saved_at(s))
 }
 
+/// The index of the tab showing the design saved at `path`, or `None` when no open tab shows it.
+/// The shown design (`app.session`) is the active tab; the background tabs are the slots, and the
+/// active slot holds none (its design is the one shown).
+pub(crate) fn tab_of_path(app: &SolveApp, path: &str) -> Option<usize> {
+    let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
+    if app.docs.slots.is_empty() {
+        return matches(&app.session).then_some(app.docs.active);
+    }
+    (0..app.docs.count()).find(|&i| match i == app.docs.active {
+        true => matches(&app.session),
+        false => app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| matches(&s.session)),
+    })
+}
+
 /// Every edit in place: of the tab shown, and of the tabs in the background.
 pub(crate) fn edits_mut(app: &mut SolveApp) -> Vec<&mut crate::edit_in_place::PartContext> {
     let mut edits: Vec<_> = app.docs.slots.iter_mut().flatten().filter_map(|s| s.edit_in_place.as_mut()).collect();
@@ -3391,6 +3412,10 @@ fn batch_step(app: &mut SolveApp) {
     app.docs.batch = None;
     // The tab left in front reads now what it skipped on the way.
     crate::linked_source::update_changed(app);
+    // A workspace close whose member tabs were all closed: the batch is spent, forget it.
+    if app.scwks.as_ref().is_some_and(|w| w.closing) {
+        crate::scwks::close_flow_finished(app);
+    }
 }
 
 /// Quit this window: confirm its unsaved designs, then set `app.quit_requested` for the host.
@@ -3868,7 +3893,12 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Value {
         _ => None,
     };
     if let Some(a) = answer {
-        answer_prompt(app, a);
+        // The workspace's own closing question takes the answer while it stands.
+        if app.scwks.as_ref().is_some_and(|w| w.close_pending) {
+            crate::scwks::answer_workspace_close(app, a);
+        } else {
+            answer_prompt(app, a);
+        }
     }
     use crate::open_elsewhere::{DiskAnswer, LockAnswer, answer_disk, answer_lock};
     match p.get("open_elsewhere").and_then(Value::as_str) {
@@ -4677,6 +4707,18 @@ pub fn prompt(app: &mut SolveApp, ctx: &egui::Context) {
     if app.tree.capture_prompt.is_some() {
         return;
     }
+    // A workspace that has never been saved asks before it goes (architecture §7): the same Save /
+    // Don't Save / Cancel, over the workspace itself, from this same confirmation control.
+    if app.scwks.as_ref().is_some_and(|w| w.close_pending) {
+        crate::scwks::workspace_close_prompt(app, ctx);
+        return;
+    }
+    // The tree's Remove on a member asks before the member leaves: its design file stays on disk
+    // (§4.5), and a dirty member design takes the ordinary close prompts after the answer.
+    if app.scwks.as_ref().is_some_and(|w| w.remove_pending.is_some()) {
+        crate::scwks::remove_member_prompt(app, ctx);
+        return;
+    }
     let Some(i) = app.docs.closing else { return };
     let name = tabs_info(app).get(i).map(|x| x.0.clone()).unwrap_or_default();
     let name_display = crate::i18n::tr_name(&name);
@@ -4884,6 +4926,10 @@ pub fn answer_prompt(app: &mut SolveApp, answer: Answer) {
             app.docs.batch = None;
             // The tab left in front was shown on the way without reading what it missed.
             crate::linked_source::update_changed(app);
+            // A workspace close the user cancelled: it stays open with its tabs.
+            if app.scwks.as_ref().is_some_and(|w| w.closing) {
+                crate::scwks::close_flow_aborted(app);
+            }
         }
     }
     quit_step(app);
@@ -4937,6 +4983,10 @@ pub(crate) fn saved_for_close(app: &mut SolveApp) {
         // Save As cancelled: the tabs not closed yet stay, the one in front reads what it missed.
         app.docs.batch = None;
         crate::linked_source::update_changed(app);
+        // A workspace close whose Save did not go through: it stays open with its tabs.
+        if app.scwks.as_ref().is_some_and(|w| w.closing) {
+            crate::scwks::close_flow_aborted(app);
+        }
     }
     quit_step(app);
     batch_step(app);

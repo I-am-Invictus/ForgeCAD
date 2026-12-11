@@ -1,0 +1,44 @@
+{
+  "en": {
+    "ui.workspace_tree_title": "Workspace",
+    "ui.workspace_kind_part_studio": "Part Studios",
+    "ui.workspace_kind_assembly": "Assemblies",
+    "ui.workspace_kind_drawing": "Drawings",
+    "ui.workspace_member_missing": "missing"
+  },
+  "ar": {
+    "ui.workspace_tree_title": "مساحة عمل",
+    "ui.workspace_kind_part_studio": "استوديوهات الأجزاء",
+    "ui.workspace_kind_assembly": "التجميعات",
+    "ui.workspace_kind_drawing": "المخططات",
+    "ui.workspace_member_missing": "مفقود"
+  },
+  "he": {
+    "ui.workspace_tree_title": "סביבת עבודה",
+    "ui.workspace_kind_part_studio": "אולפני חלקים",
+    "ui.workspace_kind_assembly": "הרכבות",
+    "ui.workspace_kind_drawing": "שרטוטים",
+    "ui.workspace_member_missing": "חסר"
+  },
+  "ja": {
+    "ui.workspace_tree_title": "ワークスペース",
+    "ui.workspace_kind_part_studio": "パートスタジオ",
+    "ui.workspace_kind_assembly": "アセンブリ",
+    "ui.workspace_kind_drawing": "図面",
+    "ui.workspace_member_missing": "見つかりません"
+  },
+  "vi": {
+    "ui.workspace_tree_title": "Không gian làm việc",
+    "ui.workspace_kind_part_studio": "Xưởng chi tiết",
+    "ui.workspace_kind_assembly": "Kết cấu",
+    "ui.workspace_kind_drawing": "Bản vẽ",
+    "ui.workspace_member_missing": "Thiếu"
+  },
+  "zh": {
+    "ui.workspace_tree_title": "工作区",
+    "ui.workspace_kind_part_studio": "零件工作室",
+    "ui.workspace_kind_assembly": "装配体",
+    "ui.workspace_kind_drawing": "工程图",
+    "ui.workspace_member_missing": "缺失"
+  }
+}

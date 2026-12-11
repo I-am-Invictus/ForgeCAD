@@ -89,7 +89,11 @@ fn relative(base: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 /// How a link stores `file` for a design saved at `design` (`None`: not saved yet).
-pub(super) fn stored(design: Option<&str>, file: &Path) -> String {
+///
+/// Public because the window writes a workspace's first manifest itself (the never-saved lifecycle
+/// is window orchestration, `crate::scwks`): a member's path is made whole against the manifest's
+/// folder by this same rule every link follows, so the window reuses it rather than restating it.
+pub fn stored(design: Option<&str>, file: &Path) -> String {
     let whole = absolute(file);
     let Some(base) = base_dir(design) else {
         return whole.to_string_lossy().into_owned();

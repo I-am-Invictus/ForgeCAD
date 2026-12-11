@@ -35,6 +35,7 @@ pub(super) enum Product {
     DrawingInspector,
     Timeline2d,
     PartsLibrary,
+    Workspace,
 }
 impl Product {
     const ALL: &[Self] = &[
@@ -51,6 +52,7 @@ impl Product {
         Self::DrawingInspector,
         Self::Timeline2d,
         Self::PartsLibrary,
+        Self::Workspace,
     ];
     const NEW_RENDER: [Self; 3] = [Self::RenderLibrary, Self::RenderInspector, Self::RenderShots];
 
@@ -74,6 +76,7 @@ impl Product {
             Self::DrawingInspector => 10,
             Self::Timeline2d => 11,
             Self::PartsLibrary => 12,
+            Self::Workspace => 13,
         }
     }
     fn visible(self, app: &crate::SolveApp) -> bool {
@@ -91,6 +94,7 @@ impl Product {
             Self::DrawingSheets => crate::drawing_workspace::sheets_visible(app),
             Self::DrawingInspector => crate::drawing_workspace::inspector_visible(app),
             Self::PartsLibrary => app.preferences.library_open,
+            Self::Workspace => app.scwks.is_some(),
         }
     }
     fn set_visible(self, app: &mut crate::SolveApp, open: bool) {
@@ -110,6 +114,10 @@ impl Product {
             Self::DrawingInspector => {}
             Self::Bom if !open => app.bom = None,
             Self::PartsLibrary => app.preferences.library_open = open,
+            // The tree follows the open workspace: it shows while one is open and hides when it
+            // closes, so there is no separate visibility to hold, and the registry keeps it
+            // non-closable so closing it cannot fight that.
+            Self::Workspace => {}
             Self::Bom | Self::SketchOptions => {}
         }
     }
@@ -129,6 +137,7 @@ impl Product {
             Self::DrawingInspector => "drawing-inspector",
             Self::Timeline2d => "timeline-2d",
             Self::PartsLibrary => "parts-library",
+            Self::Workspace => "workspace",
         }
     }
     fn kind(self) -> &'static str {
@@ -146,6 +155,7 @@ impl Product {
             Self::DrawingInspector => "solidcraft.drawing_inspector",
             Self::Timeline2d => "solidcraft.timeline_2d",
             Self::PartsLibrary => "solidcraft.parts_library",
+            Self::Workspace => "solidcraft.workspace",
         }
     }
     fn title_key(self) -> &'static str {
@@ -162,6 +172,7 @@ impl Product {
             Self::DrawingSheets => "ui.drawing_sheets.title",
             Self::DrawingInspector => "ui.drawing_sheets.settings",
             Self::PartsLibrary => "parts_library.title",
+            Self::Workspace => "ui.workspace_tree_title",
         }
     }
     fn icon(self) -> &'static str {
@@ -200,6 +211,7 @@ impl Product {
             }
             Self::DrawingInspector => crate::drawing_workspace::inspector_visible(app),
             Self::PartsLibrary => !render && !crate::render_ui::focused(app),
+            Self::Workspace => app.scwks.is_some() && !render,
         }
     }
     fn default_zone(self, placement: &crate::prefs::Prefs) -> Zone {
@@ -268,6 +280,8 @@ impl Product {
                 ("choose-folder", "parts_library.choose_another", "folder"),
                 ("design-folder", "parts_library.design_folder", "open"),
             ],
+            // The workspace tree's add button: the add-member menu opens from it.
+            Self::Workspace => vec![("add-member", "ui.workspace_add_member", "plus")],
             Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),
         };
         entries.into_iter().map(|(id, key, icon)| HeaderActionSpec { id: ControlId(id.into()), label_key: key.into(), icon: icon.into() }).collect()
@@ -440,6 +454,17 @@ impl Product {
                     })
                     .collect()
             }
+            Self::Workspace => self
+                .header_actions()
+                .into_iter()
+                .map(|action| RuntimeAction {
+                    id: action.id,
+                    label: solidcraft_ui_text::tr_by_id(&action.label_key).into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: None,
+                })
+                .collect(),
             Self::RenderShots | Self::SketchOptions | Self::Bom | Self::DrawingInspector => Vec::new(),
         };
         presentation
@@ -760,7 +785,7 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
             }
             Product::Browser => crate::browser::menu_action(app, &action.action.0).map_err(|reason| error(Rule::Availability, reason))?,
             Product::PartsLibrary => crate::parts_library::header_action(app, &action.action.0),
-            Product::RenderShots | Product::SketchOptions | Product::Bom | Product::DrawingInspector => {}
+            Product::RenderShots | Product::SketchOptions | Product::Bom | Product::DrawingInspector | Product::Workspace => {}
         }
     }
     Ok(())
@@ -1424,7 +1449,8 @@ fn registry() -> PanelResult<PanelRegistry> {
             features: PanelFeatures {
                 popout: !library,
                 hot_closable: assistant || bom || library || product == Product::DrawingInspector,
-                closable: !sketch,
+                // The workspace tree follows the open workspace, so it is not closable on its own.
+                closable: !sketch && product != Product::Workspace,
                 tabbable: !two_d,
                 collapse_keeps_bottom: two_d,
                 ..Default::default()
@@ -1891,6 +1917,9 @@ impl FramePanelContent for ProductionFrame<'_> {
         if instance.0 == Product::PartsLibrary.id() && action.0 == "sort" {
             crate::context_menu::toggle_for(self.app, button, button.left_bottom(), crate::context_menu::Target::PartsLibrarySort);
         }
+        if instance.0 == Product::Workspace.id() && action.0 == "add-member" {
+            crate::context_menu::toggle_for(self.app, button, button.left_bottom(), crate::context_menu::Target::WorkspaceAdd);
+        }
     }
 
     fn render(
@@ -1977,6 +2006,7 @@ impl FramePanelContent for ProductionFrame<'_> {
             Product::RenderLibrary => crate::render_workspace::library::shared_library(self.app, ui),
             Product::RenderInspector => crate::render_workspace::inspector_panel::shared_body(self.app, ui),
             Product::RenderShots => crate::render_workspace::shots::shared_shots(self.app, ui, context.flow, slot == ContentSlot::Inline),
+            Product::Workspace => crate::scwks::panel_contents(self.app, ui),
         }
         let capture = ui.ctx().data_mut(|data| data.remove_temp::<Option<FocusCapture>>(focus_capture_id()).flatten());
         if context.document.as_ref().map(|document| document.0.as_str()) != Some(self.app.session.document_id.as_str()) {
