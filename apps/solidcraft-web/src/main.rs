@@ -1699,7 +1699,7 @@ mod web {
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
-                        let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        let (restorable, restorer, writer, creator) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
@@ -1734,6 +1734,11 @@ mod web {
                                 }
                             })),
                             persist_design: Some(Box::new(move |path, bytes| files::persist_design(&writer, path, bytes))),
+                            // A new browser file — a workspace member's blank design — is created
+                            // exclusively: the browser's own storage is asked for the file, so one
+                            // another tab created since this page started is seen and the create is
+                            // refused rather than written over.
+                            create_new_file: Some(Box::new(move |path, bytes| files::create_exclusive(&creator, path, bytes))),
                             // A recent design on the disk, from an earlier session, opens by asking
                             // the browser for its remembered file.
                             can_restore: Some(Box::new(move |path: &str| {

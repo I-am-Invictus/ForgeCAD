@@ -1414,6 +1414,8 @@ pub struct DocTab<'a> {
     pub place: &'a str,
     /// What the file's signing provenance says, as a shield beside the name: persistent, where
     /// the tooltip can only be read by hovering. `None` for an unsigned design (or none checked).
+    /// An open workspace member's own state — a missing file, links that have changed — shows here
+    /// too, ahead of the provenance.
     pub security: Option<TabBadge>,
     /// The design's views in order. None or one: the tab is a plain tab (a one-view design gets a
     /// small + after its name). Several: the selected design's tab expands to show them (or a
@@ -1543,6 +1545,12 @@ pub enum TabBadge {
     Invalid,
     /// A newer SolidCraft's record format.
     Unsupported,
+    /// An open workspace member whose file is not on disk: the design shown is the one the tab
+    /// holds, and the file the workspace names is gone.
+    Missing,
+    /// An open workspace member whose links have changed: the designs it links to moved on since
+    /// it last read them.
+    Stale,
 }
 
 impl TabBadge {
@@ -1550,8 +1558,8 @@ impl TabBadge {
         match self {
             Self::Verified => t.agent_ok,
             Self::Signed => t.app_bar_text.gamma_multiply(0.75),
-            Self::NotCovered | Self::Unsupported => t.warning,
-            Self::Invalid => t.error,
+            Self::NotCovered | Self::Unsupported | Self::Stale => t.warning,
+            Self::Invalid | Self::Missing => t.error,
         }
     }
 }

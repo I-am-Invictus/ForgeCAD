@@ -1,0 +1,44 @@
+{
+  "en": {
+    "home.kind_workspace": "Workspace",
+    "home.new_workspace": "New workspace",
+    "home.new_workspace_hint": "Workspace · a .scwks file that groups designs",
+    "ui.workspace_tab_missing": "This workspace member's file is not on disk",
+    "ui.workspace_tab_stale": "This workspace member's links have changed"
+  },
+  "ar": {
+    "home.kind_workspace": "مساحة عمل",
+    "home.new_workspace": "مساحة عمل جديدة",
+    "home.new_workspace_hint": "مساحة عمل · ملف ‎.scwks يجمع التصاميم",
+    "ui.workspace_tab_missing": "ملف عضو مساحة العمل هذه ليس على القرص",
+    "ui.workspace_tab_stale": "ارتباطات عضو مساحة العمل هذه قد تغيّرت"
+  },
+  "he": {
+    "home.kind_workspace": "סביבת עבודה",
+    "home.new_workspace": "סביבת עבודה חדשה",
+    "home.new_workspace_hint": "סביבת עבודה · קובץ ‎.scwks שמקבץ עיצובים",
+    "ui.workspace_tab_missing": "קובץ חבר סביבת העבודה הזו אינו על הדיסק",
+    "ui.workspace_tab_stale": "הקישורים של חבר סביבת העבודה הזו השתנו"
+  },
+  "ja": {
+    "home.kind_workspace": "ワークスペース",
+    "home.new_workspace": "新しいワークスペース",
+    "home.new_workspace_hint": "ワークスペース · デザインをまとめる .scwks ファイル",
+    "ui.workspace_tab_missing": "このワークスペースのメンバーのファイルはディスク上にありません",
+    "ui.workspace_tab_stale": "このワークスペースのメンバーのリンクが変更されました"
+  },
+  "vi": {
+    "home.kind_workspace": "Không gian làm việc",
+    "home.new_workspace": "Không gian làm việc mới",
+    "home.new_workspace_hint": "Không gian làm việc · tệp .scwks gộp các thiết kế",
+    "ui.workspace_tab_missing": "Tệp của thành viên không gian làm việc này không có trên đĩa",
+    "ui.workspace_tab_stale": "Các liên kết của thành viên không gian làm việc này đã thay đổi"
+  },
+  "zh": {
+    "home.kind_workspace": "工作区",
+    "home.new_workspace": "新建工作区",
+    "home.new_workspace_hint": "工作区 · 将设计归组的 .scwks 文件",
+    "ui.workspace_tab_missing": "此工作区成员的文件不在磁盘上",
+    "ui.workspace_tab_stale": "此工作区成员的链接已更改"
+  }
+}

@@ -761,6 +761,9 @@ enum FileAction {
     NewPart,
     NewAssembly,
     NewDrawingFile,
+    /// A new `.scwks` workspace (`scwks::new_workspace`): the manifest that groups a project's
+    /// designs, made in memory and saved on its first Save.
+    NewWorkspace,
     Open,
     Import,
     Save,
@@ -1003,6 +1006,16 @@ fn start_body(app: &SolveApp) -> start_page::Start<'_, FileAction> {
             false,
             FileAction::NewDrawingFile,
         ),
+        // A workspace: the .scwks manifest that groups a project's designs, made in memory and
+        // saved on its first Save.
+        (
+            "home:new_workspace",
+            "component",
+            tr!(app, "home.new_workspace"),
+            tr!(app, "home.new_workspace_hint").into(),
+            false,
+            FileAction::NewWorkspace,
+        ),
         ("home:open_tile", "open", tr!(app, "home.open"), open_hint.into(), false, FileAction::Open),
         ("home:import", "import", tr!(app, "home.import"), tr!(app, "home.import_hint").into(), false, FileAction::Import),
     ]
@@ -1108,6 +1121,10 @@ fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {
 
 /// Kind column for a recent file: Design for `.sc`/legacy, else STEP, STL, … (#9081).
 fn recent_kind(app: &SolveApp, path: &str) -> String {
+    // A workspace is not a design: it is the manifest that groups them, so it names itself.
+    if solidcraft_engine::io::is_workspace_path(path) {
+        return tr!(app, "home.kind_workspace").to_string();
+    }
     let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("");
     // The Linked design file types say which they are; each is a design all the same.
     if ext.eq_ignore_ascii_case(solidcraft_engine::io::PART_EXT) {
@@ -1256,6 +1273,13 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
         FileAction::NewPart => crate::new_linked::new_part(app),
         FileAction::NewAssembly => crate::new_linked::new_assembly(app),
         FileAction::NewDrawingFile => crate::new_linked::new_drawing_file(app),
+        // A new workspace is made in memory (no file yet); its first Save asks for a place. A
+        // workspace already open is refused, and the reason says so on the status line.
+        FileAction::NewWorkspace => {
+            if let Err(e) = crate::scwks::new_workspace(app, &serde_json::json!({})) {
+                app.set_status(e, true);
+            }
+        }
         FileAction::Open => app.pick_open(|app, path| {
             if let Some(path) = path {
                 app.open_chosen_file(&path);
@@ -1426,6 +1450,9 @@ mod tests {
         assert_eq!(recent_kind(&app, "/tmp/plate.STL"), "STL");
         assert_eq!(recent_kind(&app, "/tmp/plate.3mf"), "3MF");
         assert_eq!(recent_kind(&app, "/tmp/plate.obj"), "OBJ");
+        // A workspace is not a design: its recent entry names itself.
+        assert_eq!(recent_kind(&app, "/tmp/plate.scwks"), "Workspace");
+        assert_eq!(recent_kind(&app, "/tmp/plate.SCWKS"), "Workspace");
     }
 
     #[test]
@@ -2049,6 +2076,26 @@ mod tests {
             crate::documents::switch(&mut h.app, 0);
             assert_eq!(h.app.session.doc.to_json(), original, "the previously open design is untouched");
         }
+    }
+
+    /// The start page's New Workspace tile: it makes a workspace in memory — no file yet, unsaved,
+    /// no members — and the start page steps aside as showing a design does. A second one while it
+    /// is open is refused, and the reason reaches the status line.
+    #[test]
+    fn the_new_workspace_tile_makes_an_unsaved_workspace() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.show(0);
+        click_file(&mut h, "home:new_workspace");
+        let ws = h.app.scwks.as_ref().expect("the tile makes a workspace");
+        assert!(ws.path.is_none(), "made in memory: no file yet");
+        assert!(ws.dirty, "and unsaved");
+        assert!(ws.members.is_empty(), "with no members yet");
+        assert!(!h.app.home.open, "the start page steps aside");
+        // A second one while the first is open is refused, keeping it, and says why.
+        h.app.home.show(0);
+        click_file(&mut h, "home:new_workspace");
+        assert!(h.app.scwks.as_ref().is_some_and(|w| w.path.is_none() && w.members.is_empty()), "the open workspace is kept");
+        assert!(h.app.status.as_ref().is_some_and(|(text, _, _)| text.contains("close the open workspace")), "{:?}", h.app.status);
     }
 
     #[test]

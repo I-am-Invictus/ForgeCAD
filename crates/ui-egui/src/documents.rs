@@ -3666,20 +3666,35 @@ fn tab_drawings(app: &SolveApp) -> Vec<Value> {
 }
 
 /// What a design's signature says, for its tab's tooltip: the last verification when one ran, or
-/// that the file carries records that have not been checked in this session.
+/// that the file carries records that have not been checked in this session. An open workspace
+/// member's own state leads it — a missing file, links that have changed — the way its shield does;
+/// a member in neither state, and every design that is not a member, keeps its signature line.
 fn tab_security(app: &SolveApp) -> Vec<Option<String>> {
     open_sessions(app)
         .into_iter()
-        .map(|session| {
-            if let Some(report) = &session.provenance {
+        .enumerate()
+        .map(|(i, session)| {
+            let member_line = match workspace_tab_state(app, i, session.path.as_deref()) {
+                Some(crate::app_bar::TabBadge::Missing) => Some(tr!("ui.workspace_tab_missing").to_string()),
+                Some(crate::app_bar::TabBadge::Stale) => Some(tr!("ui.workspace_tab_stale").to_string()),
+                _ => None,
+            };
+            let signature_line = if let Some(report) = &session.provenance {
                 if session.is_dirty() {
-                    return Some(tr!("ui.open_signature_changed").to_string());
+                    Some(tr!("ui.open_signature_changed").to_string())
+                } else {
+                    let trusted = report.newest().is_some_and(|record| signer_trusted(app, record));
+                    Some(signature_line(report, trusted))
                 }
-                let trusted = report.newest().is_some_and(|record| signer_trusted(app, record));
-                return Some(signature_line(report, trusted));
+            } else {
+                let signed = session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
+                signed.then(|| tr!("ui.open_signature_unverified").to_string())
+            };
+            match (member_line, signature_line) {
+                (Some(member), Some(signature)) => Some(format!("{member}\n{signature}")),
+                (Some(member), None) => Some(member),
+                (None, signature) => signature,
             }
-            let signed = session.provenance_chain.as_ref().is_some_and(|chain| !chain.records.is_empty());
-            signed.then(|| tr!("ui.open_signature_unverified").to_string())
         })
         .collect()
 }
@@ -3706,12 +3721,42 @@ pub(crate) fn trusted_fingerprint(trusted: &str, fingerprint: &str) -> bool {
         .any(|entry| entry.eq_ignore_ascii_case(fingerprint))
 }
 
-/// The shield each design tab shows, from the same last check as its tooltip.
+/// Whether the design in tab `i` has links whose files moved on since it last read them: the
+/// stamps `linked_source` keeps record a changed (or unreadable) file as `None` until the tab
+/// reads it again on its return. This is the workspace member's stale state, through the same
+/// machinery every design's link refresh uses.
+fn tab_links_changed(app: &SolveApp, i: usize) -> bool {
+    let stamps = if app.docs.slots.is_empty() || i == app.docs.active {
+        &app.docs.link_stamps
+    } else {
+        app.docs.slots.get(i).and_then(Option::as_ref).map_or(&[][..], |d| &d.link_stamps[..])
+    };
+    stamps.iter().any(|(_, s)| s.is_none())
+}
+
+/// The open workspace's state for the design at `path`, as the tab strip shows it: a missing
+/// file, or links that have changed. `None` when no workspace is open or the file is not a member.
+fn workspace_tab_state(app: &SolveApp, i: usize, path: Option<&str>) -> Option<crate::app_bar::TabBadge> {
+    use crate::app_bar::TabBadge;
+    let member = path.and_then(|path| crate::scwks::member_at_path(app, path))?;
+    if !member.exists {
+        return Some(TabBadge::Missing);
+    }
+    tab_links_changed(app, i).then_some(TabBadge::Stale)
+}
+
+/// The shield each design tab shows, from the same last check as its tooltip. An open workspace
+/// member's own state — a missing file, links that have changed — shows ahead of the file's
+/// provenance; a member in neither state keeps its provenance shield, as every design does.
 fn tab_badges(app: &SolveApp) -> Vec<Option<crate::app_bar::TabBadge>> {
     use crate::app_bar::TabBadge;
     open_sessions(app)
         .into_iter()
-        .map(|session| {
+        .enumerate()
+        .map(|(i, session)| {
+            if let Some(badge) = workspace_tab_state(app, i, session.path.as_deref()) {
+                return Some(badge);
+            }
             if let Some(report) = &session.provenance {
                 if session.is_dirty() {
                     return Some(TabBadge::Signed);
@@ -5427,6 +5472,126 @@ mod tests {
         h.app.session.provenance = None;
         h.app.session.provenance_chain = Some(solidcraft_engine::io::ProvenanceChain { records: vec![vec![1]], truncated: false });
         assert_eq!(tab_badges(&h.app), vec![Some(crate::app_bar::TabBadge::Signed)]);
+    }
+
+    /// A workspace with one member whose design is on disk, opened: the member's design is in a
+    /// tab of its own and shown, the workspace is held beside the tabs. Returns the workspace
+    /// path, the member's id and the member file's path.
+    fn open_workspace_with_member(h: &mut crate::scenario::Harness) -> (String, String, String) {
+        let ws = h.dir.join("bracket.scwks");
+        let ws = ws.to_str().expect("the temp path is utf-8").to_string();
+        let member = h.dir.join("arm.sc");
+        let member = member.to_str().expect("the temp path is utf-8").to_string();
+        {
+            let mut source = solidcraft_engine::Session::default();
+            source.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+            source.execute("file.save", &json!({"path": member})).unwrap();
+        }
+        let id = {
+            let mut s = solidcraft_engine::Session::default();
+            s.execute("workspace.new", &json!({"name": "Bracket", "path": ws})).unwrap();
+            let member = s.execute("workspace.add_member", &json!({"path": ws, "kind": "part_studio", "name": "Arm", "file": member})).unwrap();
+            let id = member["member"]["id"].as_str().expect("the member has an id").to_string();
+            s.execute("workspace.set_active", &json!({"path": ws, "id": id})).unwrap();
+            id
+        };
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        (ws, id, member)
+    }
+
+    /// The index of the tab showing the design of `path`.
+    fn tab_index_of(app: &SolveApp, path: &str) -> usize {
+        open_sessions(app).iter().position(|s| s.path.as_deref().is_some_and(|p| same_path(p, path))).expect("the member design is open in a tab")
+    }
+
+    /// Set the link stamps of tab `i` the way [`tab_links_changed`] reads them: the shown design
+    /// keeps its stamps in `Documents::link_stamps`, a tab behind another in its slot.
+    fn set_tab_link_stamps(app: &mut SolveApp, i: usize, stamps: Vec<(u64, crate::linked_source::Stamp)>) {
+        if app.docs.slots.is_empty() || i == app.docs.active {
+            app.docs.link_stamps = stamps;
+        } else if let Some(slot) = app.docs.slots.get_mut(i).and_then(Option::as_mut) {
+            slot.link_stamps = stamps;
+        }
+    }
+
+    /// An open workspace member whose file is gone shows the Missing shield and says so in its
+    /// tooltip. The presence check is what finds the file gone; the badge reads the held member
+    /// state, so the test sets that state the way the check's answer would.
+    #[test]
+    fn a_workspace_member_whose_file_is_gone_shows_a_missing_shield() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (_ws, member_id, member) = open_workspace_with_member(&mut h);
+        let i = tab_index_of(&h.app, &member);
+        assert!(tab_badges(&h.app)[i].is_none(), "the member design is unsigned and its file is there");
+        h.app.scwks.as_mut().unwrap().members.iter_mut().find(|m| m.id == member_id).unwrap().exists = false;
+        assert_eq!(tab_badges(&h.app)[i], Some(crate::app_bar::TabBadge::Missing));
+        let security = tab_security(&h.app);
+        let line = security[i].as_deref().expect("the tab has a security line");
+        assert!(line.contains(tr!("ui.workspace_tab_missing")), "{line}");
+    }
+
+    /// An open workspace member whose links have changed shows the Stale shield: the stamps record
+    /// the change, and the badge reads them the way every design's link refresh does. Stamps that
+    /// all read fine are not stale.
+    #[test]
+    fn a_workspace_member_whose_links_changed_shows_a_stale_shield() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (_ws, _member_id, member) = open_workspace_with_member(&mut h);
+        let i = tab_index_of(&h.app, &member);
+        assert!(tab_badges(&h.app)[i].is_none());
+        set_tab_link_stamps(&mut h.app, i, vec![(0, None)]);
+        assert_eq!(tab_badges(&h.app)[i], Some(crate::app_bar::TabBadge::Stale));
+        let security = tab_security(&h.app);
+        let line = security[i].as_deref().expect("the tab has a security line");
+        assert!(line.contains(tr!("ui.workspace_tab_stale")), "{line}");
+        set_tab_link_stamps(&mut h.app, i, vec![(0, Some((std::time::SystemTime::now(), 0)))]);
+        assert!(tab_badges(&h.app)[i].is_none(), "links that read fine are not stale");
+    }
+
+    /// A workspace member in neither state keeps its provenance shield: the workspace adds nothing
+    /// to a design whose file is there and whose links have not changed.
+    #[test]
+    fn a_workspace_member_in_neither_state_keeps_its_provenance_shield() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let (_ws, _member_id, member) = open_workspace_with_member(&mut h);
+        let i = tab_index_of(&h.app, &member);
+        // The shown design lives in `app.session`; a tab behind it lives in its slot, the way
+        // `dirty` and `tab_links_changed` read them.
+        let session = if h.app.docs.slots.is_empty() || i == h.app.docs.active {
+            &mut h.app.session
+        } else {
+            &mut h.app.docs.slots.get_mut(i).and_then(Option::as_mut).expect("the member is in a tab").session
+        };
+        let record = solidcraft_engine::io::ProvenanceRecord {
+            signer: solidcraft_engine::io::ProvenanceSigner::OpenPgp { fingerprint: "0123456789ABCDEF".into(), user_id: None },
+            author: None,
+            tool: None,
+            note: None,
+            created: None,
+            app: "test".into(),
+            format: "solidcraft/55".into(),
+            pending: Vec::new(),
+            document: [0; 32],
+            container: [0; 32],
+            parts: 0,
+            signature_valid: true,
+            covered: true,
+        };
+        session.provenance = Some(solidcraft_engine::io::ProvenanceReport {
+            chain: Default::default(),
+            records: vec![record],
+            status: solidcraft_engine::io::ProvenanceStatus::Valid,
+        });
+        session.mark_saved();
+        h.app.preferences.trusted_signing_keys = "0123456789ABCDEF".into();
+        assert_eq!(tab_badges(&h.app)[i], Some(crate::app_bar::TabBadge::Verified));
+        // The file goes missing: the workspace state takes the shield, the provenance waits.
+        let id = crate::scwks::member_at_path(&h.app, &member).expect("the member is in the open workspace").id;
+        h.app.scwks.as_mut().unwrap().members.iter_mut().find(|m| m.id == id).unwrap().exists = false;
+        assert_eq!(tab_badges(&h.app)[i], Some(crate::app_bar::TabBadge::Missing));
     }
 
     #[test]

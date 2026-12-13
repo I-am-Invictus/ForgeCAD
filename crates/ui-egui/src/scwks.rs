@@ -29,10 +29,12 @@
 //! Named `scwks` after the file format it manages: this crate's `workspace.rs` is the ribbon's
 //! panel-layout workspaces (the Render and Drawing pages, plugin workspaces), a different concept.
 
+use solidcraft_engine::Session;
 use solidcraft_engine::workspace::{FORMAT_V1, Member as ManifestMember, MemberKind, Metadata, Workspace as Manifest, ids};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 
 use crate::SolveApp;
 use crate::documents::Answer;
@@ -103,6 +105,19 @@ pub struct OpenWorkspace {
     /// workspace, and the member goes only from the answer ([`remove_member_prompt`]). Its design
     /// file is never deleted (§4.5). [`request_remove_member`] raises it; every answer clears it.
     pub remove_pending: Option<String>,
+    /// Member-file presence checks in flight, off the window thread (the Start page's recent files
+    /// are checked the same way, [`crate::home`]): a stat of a slow or disconnected drive must not
+    /// hold up the frame. Each answer carries the generation it was asked for.
+    #[cfg(not(target_arch = "wasm32"))]
+    check_rx: Vec<std::sync::mpsc::Receiver<(u64, Vec<(String, bool)>)>>,
+    /// Bumped whenever the held member set or their files change (a member operation, a save): a
+    /// check's answer from an older generation is dropped, so a stale result never overwrites the
+    /// newer truth the manifest and the engine's commands give.
+    check_generation: u64,
+    /// Member ids whose presence the current generation has settled, asked for or answered: a
+    /// member is not asked again until the generation moves on, so an open workspace does not stat
+    /// the same files every frame.
+    checked: std::collections::HashSet<String>,
 }
 
 impl OpenWorkspace {
@@ -114,10 +129,24 @@ impl OpenWorkspace {
     /// validates them as it always has; `path` names the workspace file for the window state.
     /// Returns the reply the command gave, so the window and a headless caller answer alike.
     pub fn open(app: &mut SolveApp, path: &str, params: &Value) -> Result<Value, String> {
+        // One workspace is open at a time. Another one is refused — the way `workspace.new`
+        // refuses while one is open — rather than dropping the open workspace and its member tabs
+        // unasked. The one already open at this very path is re-read in place: the manifest file is
+        // the truth, and the open member tabs are the same workspace's, so the active member's
+        // `doc.open` reuse switches to its tab instead of duplicating it.
+        if let Some(w) = app.scwks.as_ref()
+            && let Some(open_path) = w.path.as_deref()
+            && !crate::documents::same_path(open_path, path)
+        {
+            return Err("close the open workspace before opening another".to_string());
+        }
         let reply = app.session.execute("workspace.open", params).map_err(|e| e.to_string())?;
         let state = Self::from_reply(path, &reply)?;
         let active = state.active.clone();
         app.scwks = Some(state);
+        // A workspace a user opens is recent, the way a design is: the Start page lists it and
+        // opens it again from there.
+        app.home.add_recent(path);
         // The active member opens when it has a file on disk; one that does not is already listed
         // in `missing`, and a member that fails to open is reported, not fatal to the workspace.
         if let Some(id) = active
@@ -145,7 +174,18 @@ impl OpenWorkspace {
             closing: false,
             close_pending: false,
             remove_pending: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            check_rx: Vec::new(),
+            check_generation: 0,
+            checked: std::collections::HashSet::new(),
         })
+    }
+
+    /// The held member set or their files have changed: a presence check asked for before this must
+    /// not overwrite what is held now, and every member is asked for again.
+    fn bump_check(&mut self) {
+        self.check_generation += 1;
+        self.checked.clear();
     }
 
     /// Open the member's design in a tab — or switch to the tab it is already open in, as
@@ -191,6 +231,108 @@ impl OpenWorkspace {
     }
 }
 
+/// Ask, off the window thread, whether each member's file is on disk now: a stat of a slow or
+/// disconnected drive must not hold up the frame, the way the Start page's recent files are
+/// ([`crate::home`]). A member the current generation has settled —
+/// asked for or answered — is not asked again, so an open workspace does not stat the same files
+/// every frame; the generation moves on when the member set or their files change
+/// ([`OpenWorkspace::bump_check`]), and an answer from an older generation is dropped, so a stale
+/// result never overwrites the newer truth the manifest gives. The browser's files are in memory,
+/// so there they are looked up here; no thread wakes the page.
+pub(crate) fn ask_member_presence(app: &mut SolveApp, ctx: &egui::Context) {
+    // What to ask: members with a file whose presence the current generation has not settled.
+    let todo: Vec<(String, String)> = app.scwks.as_ref().map_or(Vec::new(), |w| {
+        w.members
+            .iter()
+            .filter(|m| m.path.is_some() && !w.checked.contains(&m.id))
+            .map(|m| (m.id.clone(), m.path.clone().unwrap_or_default()))
+            .collect()
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if !todo.is_empty() {
+            if let Some(w) = app.scwks.as_mut() {
+                for (id, _) in &todo {
+                    w.checked.insert(id.clone());
+                }
+            }
+            let generation = app.scwks.as_ref().map_or(0, |w| w.check_generation);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wake = ctx.clone();
+            let spawned = std::thread::Builder::new().name("workspace-members".into()).spawn(move || {
+                let answers: Vec<(String, bool)> = todo.into_iter().map(|(id, path)| (id, solidcraft_engine::io::vfs::exists(&path))).collect();
+                if tx.send((generation, answers)).is_err() {
+                    return;
+                }
+                wake.request_repaint();
+            });
+            if spawned.is_ok()
+                && let Some(w) = app.scwks.as_mut()
+            {
+                w.check_rx.push(rx);
+            }
+        }
+        // Answers: kept only while their generation is the held one; a stale one is dropped with
+        // its receiver, and a member whose file moved on since is asked again by the next generation.
+        let mut answers: Vec<(String, bool)> = Vec::new();
+        if let Some(w) = app.scwks.as_mut() {
+            let generation = w.check_generation;
+            w.check_rx.retain_mut(|rx| match rx.try_recv() {
+                Ok((asked, result)) => {
+                    if asked == generation {
+                        answers.extend(result);
+                    }
+                    false
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => true,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+            });
+        }
+        if !answers.is_empty() {
+            apply_presence(app, &answers);
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        if !todo.is_empty() {
+            let answers: Vec<(String, bool)> = todo.iter().map(|(id, path)| (id.clone(), solidcraft_engine::io::vfs::exists(path))).collect();
+            if let Some(w) = app.scwks.as_mut() {
+                for (id, _) in &answers {
+                    w.checked.insert(id.clone());
+                }
+            }
+            apply_presence(app, &answers);
+        }
+    }
+}
+
+/// Fold presence answers into the held workspace: each member's own flag, and the missing names
+/// the tree and the tabs read. A member gone from the manifest since the answer was asked for is
+/// skipped — the generation guard usually drops such an answer whole.
+fn apply_presence(app: &mut SolveApp, answers: &[(String, bool)]) {
+    let Some(w) = app.scwks.as_mut() else { return };
+    for (id, there) in answers {
+        if let Some(m) = w.members.iter_mut().find(|m| &m.id == id) {
+            m.exists = *there;
+        }
+    }
+    w.missing = w.members.iter().filter(|m| !m.exists).map(|m| m.name.clone()).collect();
+}
+
+/// The open workspace's member for a design file's path, by the one rule paths are compared by
+/// ([`crate::documents::same_path`]): `None` when no workspace is open or the file is not a member.
+/// A member's tab holds the member's path verbatim — the engine opens it from the manifest — so the
+/// members are matched as text first, and that answers without asking the disk; the scan below
+/// still decides the spellings that are one file only on disk (a symlink, a case, a `.`).
+pub(crate) fn member_at_path(app: &SolveApp, path: &str) -> Option<Member> {
+    let members = &app.scwks.as_ref()?.members;
+    if let Some(member) = members.iter().find(|m| m.path.as_deref() == Some(path)) {
+        return Some(member.clone());
+    }
+    members.iter().find(|m| m.path.as_deref().is_some_and(|p| crate::documents::same_path(p, path))).cloned()
+}
+
 /// The `workspace.new` result as the window reads it: the manifest the engine made, and the file
 /// it saved it in when `path` was given.
 #[derive(Deserialize)]
@@ -228,6 +370,10 @@ pub(crate) fn new_workspace(app: &mut SolveApp, params: &Value) -> Result<Value,
                 closing: false,
                 close_pending: false,
                 remove_pending: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                check_rx: Vec::new(),
+                check_generation: 0,
+                checked: std::collections::HashSet::new(),
             });
             // The workspace is shown: the File / Start page steps aside, as showing a design does.
             app.home.open = false;
@@ -300,6 +446,9 @@ where
         w.active = active;
         w.missing = w.members.iter().filter(|m| !m.exists).map(|m| m.name.clone()).collect();
         w.dirty = true;
+        // The member set changed: presence checks asked for before this are stale, and every
+        // member is asked for again.
+        w.bump_check();
     }
     Ok(())
 }
@@ -360,8 +509,25 @@ fn refresh_members(app: &mut SolveApp, ws_path: &str) -> Result<(), String> {
         w.name = listed.name;
         w.members = listed.members;
         w.missing = w.members.iter().filter(|m| !m.exists).map(|m| m.name.clone()).collect();
+        // The member set came from the file: presence checks asked for before this are stale.
+        w.bump_check();
     }
     Ok(())
+}
+
+/// The file a new member design gets: its derived path beside the workspace, refused when a file is
+/// already there — asked of the storage in use, so the browser's own files answer like the disk's.
+/// Drawings are a different kind of file and are not created here — they are added from an existing
+/// file. The browser's authoritative check is the storage's own and is asynchronous, so the browser's
+/// new-member flow defers the creation ([`start_member_create`]) instead of writing here; this path
+/// stays the synchronous one for hosts that keep the files themselves.
+fn new_member_file_path(ws_path: &str, kind: &str, name: &str) -> Result<String, String> {
+    let ext = match kind {
+        "part_studio" => solidcraft_engine::io::DESIGN_EXT,
+        "assembly" => solidcraft_engine::io::ASSEMBLY_EXT,
+        _ => return Err("a new drawing member is not created here; give an existing drawing file".to_string()),
+    };
+    derive_member_path(ws_path, name, ext)
 }
 
 /// Create the file a new member design gets: a blank design in a tab of its own, saved to a new
@@ -369,12 +535,7 @@ fn refresh_members(app: &mut SolveApp, ws_path: &str) -> Result<(), String> {
 /// creating a member never overwrites a file. Drawings are a different kind of file and are not
 /// created here — they are added from an existing file.
 fn create_new_member_file(app: &mut SolveApp, ws_path: &str, kind: &str, name: &str) -> Result<String, String> {
-    let ext = match kind {
-        "part_studio" => solidcraft_engine::io::DESIGN_EXT,
-        "assembly" => solidcraft_engine::io::ASSEMBLY_EXT,
-        _ => return Err("a new drawing member is not created here; give an existing drawing file".to_string()),
-    };
-    let derived = derive_member_path(ws_path, name, ext)?;
+    let derived = new_member_file_path(ws_path, kind, name)?;
     // A blank design of its own, shown, then saved to the derived file beside the workspace.
     app.run("file.new", json!({"new_tab": true, "name": name})).map_err(|e| e.to_string())?;
     app.run("file.save", json!({"path": derived})).map_err(|e| e.to_string())?;
@@ -402,13 +563,29 @@ pub(crate) fn add_member(app: &mut SolveApp, params: &Value) -> Result<Value, St
     };
     let file = match file {
         Some(file) => file,
+        // The browser's member file is created exclusively and authoritatively, and the answer
+        // follows the write: the member is recorded once the file is durable, never over a write in
+        // flight or over a file the storage already held. The synchronous create below stays for the
+        // hosts that keep the files themselves.
+        None if app.services.create_new_file.is_some() => {
+            start_member_create(app, ws_path, kind, name, None)?;
+            return Ok(json!({"creating": true}));
+        }
         None => create_new_member_file(app, &ws_path, &kind, &name)?,
     };
+    record_member(app, &ws_path, &kind, &name, &file)
+}
+
+/// Record a member whose file exists, the way the synchronous create does: the engine records it in
+/// the manifest, the held tree refreshes from it, and the design then opens best-effort — a member
+/// whose file cannot be opened stays recorded with the reason in the status. Returns the engine's
+/// answer, so the deferred creation can hand it to a control caller once the write is acknowledged.
+fn record_member(app: &mut SolveApp, ws_path: &str, kind: &str, name: &str, file: &str) -> Result<Value, String> {
     let reply = app
         .session
         .execute("workspace.add_member", &json!({"path": ws_path, "kind": kind, "name": name, "file": file}))
         .map_err(|e| e.to_string())?;
-    refresh_members(app, &ws_path)?;
+    refresh_members(app, ws_path)?;
     let exists = reply["member"]["exists"].as_bool().unwrap_or(false);
     let member_id = reply["member"]["id"].as_str().map(str::to_string);
     if exists
@@ -460,7 +637,7 @@ fn add_member_unsaved(app: &mut SolveApp, params: &Value) -> Result<Value, Strin
     let Some(id) = app.scwks.as_ref().and_then(|w| w.members.last().map(|m| m.id.clone())) else {
         return Err("the member just added is not in the workspace".to_string());
     };
-    if p.file.as_deref().is_some_and(|file| std::path::Path::new(file).exists())
+    if p.file.as_deref().is_some_and(solidcraft_engine::io::vfs::exists)
         && let Err(e) = OpenWorkspace::open_member(app, &id)
     {
         app.set_status(e, true);
@@ -796,8 +973,12 @@ pub(crate) fn request_remove_member(app: &mut SolveApp, id: &str) {
 
 /// The file a new member design gets beside the workspace: the workspace's own name, the member's
 /// name made safe for a file name, and the kind's extension. A path already taken is refused, so
-/// creating a member never overwrites a file.
+/// creating a member never overwrites a file — asked of the storage in use, so the browser's own
+/// files answer like the disk's.
 fn derive_member_path(ws_path: &str, name: &str, ext: &str) -> Result<String, String> {
+    if cfg!(target_arch = "wasm32") && is_browser_disk_workspace(ws_path) {
+        return Err(disk_workspace_member_refusal());
+    }
     let dir = std::path::Path::new(ws_path).parent().ok_or("the workspace file has no folder")?;
     let stem = std::path::Path::new(ws_path).file_stem().and_then(|s| s.to_str()).ok_or("the workspace file has no name")?;
     let safe = sanitize_name(name);
@@ -805,10 +986,26 @@ fn derive_member_path(ws_path: &str, name: &str, ext: &str) -> Result<String, St
         return Err("the member name has no characters a file name can hold".to_string());
     }
     let path = dir.join(format!("{stem}-{safe}.{ext}"));
-    if path.exists() {
-        return Err(format!("a file is already there: {}", path.to_string_lossy()));
+    let shown = path.to_string_lossy().into_owned();
+    if solidcraft_engine::io::vfs::exists(&shown) {
+        return Err(format!("a file is already there: {shown}"));
     }
-    Ok(path.to_string_lossy().into_owned())
+    Ok(shown)
+}
+
+/// Whether `ws_path` is a workspace the browser keeps on the computer's disk: `/disk/<id>/<name>`,
+/// the engine path of one file handle. The web app names these prefixes (its `disk.rs`), and
+/// `home.rs` shows paths with them the same way.
+fn is_browser_disk_workspace(ws_path: &str) -> bool {
+    ws_path.starts_with("/disk/")
+}
+
+/// The refusal for a new member beside a workspace the browser keeps on the computer's disk: one
+/// handle keeps one file, so the member's derived path would be written through the workspace's
+/// own handle and replace it. Refused before anything is written: the workspace moves to the
+/// browser's storage (Save As), or its members are added from existing files.
+fn disk_workspace_member_refusal() -> String {
+    "a workspace saved on your computer's disk cannot take new members in the browser: each disk file is kept as one file, and a new member would write over the workspace file itself. Save the workspace in browser storage (Save As), or add members from existing files".to_string()
 }
 
 /// A member name made safe for a file name: the characters a file name cannot hold are removed.
@@ -820,6 +1017,9 @@ fn sanitize_name(name: &str) -> String {
 /// when a member design could not be saved: the manifest must not point at designs holding work
 /// that is not in their files.
 fn save_member_designs(app: &mut SolveApp) -> Result<(), String> {
+    if app.services.persist_design.is_some() {
+        return save_member_designs_browser(app);
+    }
     let saved = crate::save_job::run_save_all(app, &json!({}))?;
     let member_paths: Vec<String> = match app.scwks.as_ref() {
         Some(w) => w.members.iter().filter_map(|m| m.path.clone()).collect(),
@@ -839,6 +1039,56 @@ fn save_member_designs(app: &mut SolveApp) -> Result<(), String> {
                 let reason = entry["reason"].as_str().unwrap_or("it could not be saved");
                 return Err(format!("member `{name}` was not saved ({reason}); the workspace is not saved"));
             }
+        }
+    }
+    Ok(())
+}
+
+/// The browser's save-all runs asynchronously with host storage and cannot complete inside this
+/// synchronous command, so member designs are saved the way the browser's synchronous save-all
+/// fallback does: each dirty member's scratch copy writes through the engine — its bytes reach
+/// browser storage through the next flush — and the session takes the saved state. A member that
+/// cannot be saved refuses the workspace save exactly as the native path does, with the same
+/// reasons. Designs that are not members keep their own save flow.
+fn save_member_designs_browser(app: &mut SolveApp) -> Result<(), String> {
+    if app.docs.save_prompt_busy() {
+        return Err("finish the save prompt before saving the workspace".to_string());
+    }
+    let member_paths: Vec<String> = match app.scwks.as_ref() {
+        Some(w) => w.members.iter().filter_map(|m| m.path.clone()).collect(),
+        None => return Ok(()),
+    };
+    let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
+    let params = crate::toolbar::provenance_params(app);
+    let keep_print_faces = app.preferences.keep_print_faces;
+    for path in &member_paths {
+        let Some(session) = crate::documents::session_at(app, path) else { continue };
+        if !session.is_dirty() || session.unchanged_import() {
+            continue;
+        }
+        let (uid, document_id, name, previous_path) = (session.uid, session.document_id.clone(), session.doc.name.clone(), session.path.clone());
+        let busy = crate::save_job::host_pending(app, uid) || crate::save_job::host_path_pending(app, path);
+        let refusing = solidcraft_engine::save_all_skip_reason(session)
+            .or(refreshing_assembly
+                .as_deref()
+                .is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)))
+                .then_some("refreshing"))
+            .or(busy.then_some("busy"));
+        if let Some(reason) = refusing {
+            return Err(format!("member `{name}` was not saved ({reason}); the workspace is not saved"));
+        }
+        let mut copy = session.scratch();
+        copy.path.clone_from(&session.path);
+        copy.signing_allowed = true;
+        copy.keep_print_faces = keep_print_faces;
+        match copy.execute("file.save", &params) {
+            Ok(_) => {
+                if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, uid, &document_id) {
+                    owner.adopt_save(&copy);
+                }
+                crate::save_job::adopt_saved_metadata(app, uid, &document_id, previous_path);
+            }
+            Err(e) => return Err(format!("member `{name}` was not saved ({e}); the workspace is not saved")),
         }
     }
     Ok(())
@@ -876,12 +1126,22 @@ pub(crate) fn save_workspace(app: &mut SolveApp, params: &Value) -> Result<Value
         check_save_path(ws, params)?;
         ws.path.clone().ok_or("the workspace has never been saved; use workspace.save_as")?
     };
+    // The browser writes through host storage and answers once it is durable: the save begins here and
+    // [`tick_workspace_saving`] completes it, so success is never reported over a write in flight.
+    if app.services.persist_design.is_some() {
+        start_workspace_save(app, WorkspaceSaveKind::Save, ws_path, None, false)?;
+        return Ok(json!({"saving": true}));
+    }
     save_member_designs(app)?;
     sync_active_member(app)?;
     app.session.execute("workspace.save", &json!({"path": ws_path})).map_err(|e| e.to_string())?;
     if let Some(w) = app.scwks.as_mut() {
         w.dirty = false;
+        // The save wrote member files: presence checks asked for before this are stale.
+        w.bump_check();
     }
+    // A saved workspace is recent, the way a saved design is.
+    app.home.add_recent(&ws_path);
     Ok(json!({"saved": true, "path": ws_path}))
 }
 
@@ -902,18 +1162,30 @@ fn save_workspace_unsaved(app: &mut SolveApp, params: &Value) -> Result<Value, S
     let p: UnsavedSaveParams = serde_json::from_value(params.clone()).map_err(|e| format!("workspace.save: {e}"))?;
     match p.path {
         Some(dest) => {
+            // The browser writes through host storage and answers once it is durable; the first Save
+            // begins here and [`tick_workspace_saving`] completes it.
+            if app.services.persist_design.is_some() {
+                start_workspace_save(app, WorkspaceSaveKind::First, dest, None, false)?;
+                return Ok(json!({"saving": true}));
+            }
             first_save(app, &dest)?;
             Ok(json!({"saved": true, "path": dest}))
         }
         None => {
             let default = first_save_default_name(app);
             app.pick_save(&default, &[solidcraft_engine::io::WORKSPACE_EXT], |app, chosen| {
-                if let Some(path) = chosen
-                    && let Err(e) = first_save(app, &path)
-                {
+                let Some(path) = chosen else { return };
+                // The browser's first Save goes through host storage and is answered when durable; the
+                // native one writes synchronously, as it always has. Cancelling the picker (no `chosen`)
+                // leaves the workspace unsaved and open, as it does a design.
+                let result = if app.services.persist_design.is_some() {
+                    start_workspace_save(app, WorkspaceSaveKind::First, path, None, false)
+                } else {
+                    first_save(app, &path)
+                };
+                if let Err(e) = result {
                     app.set_status(e, true);
                 }
-                // Cancelling the picker leaves the workspace unsaved and open, as it does a design.
             });
             Ok(json!({"saving": true}))
         }
@@ -939,7 +1211,7 @@ fn first_save(app: &mut SolveApp, dest: &str) -> Result<(), String> {
     if dest.trim().is_empty() || dest.len() >= 4096 {
         return Err("`path` must be a whole path, not blank and under 4096 bytes".to_string());
     }
-    if std::path::Path::new(dest).exists() {
+    if solidcraft_engine::io::vfs::exists(dest) {
         return Err(format!("a file is already there: {dest}"));
     }
     save_member_designs(app)?;
@@ -960,6 +1232,8 @@ fn first_save(app: &mut SolveApp, dest: &str) -> Result<(), String> {
         w.dirty = false;
     }
     refresh_members(app, dest)?;
+    // The workspace now has its file: it is recent, the way a saved design is.
+    app.home.add_recent(dest);
     Ok(())
 }
 
@@ -972,6 +1246,12 @@ pub(crate) fn save_workspace_as(app: &mut SolveApp, params: &Value) -> Result<Va
         // Save As before the first Save asks for the place the workspace has never had: the same
         // first-Save write, to the path named.
         let new_path = params.get("new_path").and_then(Value::as_str).ok_or("workspace.save_as: missing `new_path`")?.to_string();
+        // The browser writes through host storage and answers once it is durable, the same first-Save
+        // write the native path runs synchronously.
+        if app.services.persist_design.is_some() {
+            start_workspace_save(app, WorkspaceSaveKind::First, new_path, None, false)?;
+            return Ok(json!({"saving": true}));
+        }
         first_save(app, &new_path)?;
         let w = app.scwks.as_ref().ok_or("no workspace is open")?;
         return Ok(json!({"id": w.id, "name": w.name, "path": new_path, "member_count": w.members.len()}));
@@ -986,6 +1266,12 @@ pub(crate) fn save_workspace_as(app: &mut SolveApp, params: &Value) -> Result<Va
         }
         (ws_path, new_path)
     };
+    // The browser writes through host storage and answers once it is durable: Save As begins here and
+    // [`tick_workspace_saving`] completes it, rebasing every member path to the new file's folder.
+    if app.services.persist_design.is_some() {
+        start_workspace_save(app, WorkspaceSaveKind::SaveAs, new_path, None, false)?;
+        return Ok(json!({"saving": true}));
+    }
     save_member_designs(app)?;
     sync_active_member(app)?;
     let reply = app.session.execute("workspace.save_as", &json!({"path": ws_path, "new_path": new_path})).map_err(|e| e.to_string())?;
@@ -994,7 +1280,437 @@ pub(crate) fn save_workspace_as(app: &mut SolveApp, params: &Value) -> Result<Va
         w.dirty = false;
     }
     refresh_members(app, &new_path)?;
+    // The workspace's new file is recent, the way a design saved under a new name is.
+    app.home.add_recent(&new_path);
     Ok(reply)
+}
+
+/// What a browser workspace save was asked to do. The kind decides where the manifest is written,
+/// whether the held workspace takes a new backing path, and the shape of the reply.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum WorkspaceSaveKind {
+    /// `workspace.save` to the workspace's own existing file: the held path stays and the shown
+    /// member becomes active.
+    Save,
+    /// `workspace.save_as` to a new file: the held workspace follows it and the shown member becomes
+    /// active.
+    SaveAs,
+    /// The first Save of a workspace that has never been saved: the held workspace takes `dest` and
+    /// the active member is left as it was.
+    First,
+}
+
+/// One member design's write in flight: the scratch copy prepared for a host save, and the browser's
+/// acknowledgment of it. The member is adopted as saved only when that acknowledgment says the write
+/// landed, so a member whose file is not durable is never left clean.
+struct MemberWrite {
+    uid: u64,
+    document_id: String,
+    previous_path: Option<String>,
+    name: String,
+    original_name: String,
+    copy: Session,
+    done: Receiver<Result<(), String>>,
+}
+
+/// A browser workspace save under way. Phase one writes every dirty member design through host
+/// storage, each acknowledged; phase two writes the manifest, but only once every member write is
+/// acknowledged, so a workspace is never reported saved over a member whose work is not durable. The
+/// workspace stays dirty until the manifest's own write is acknowledged. It is held on [`SolveApp`]
+/// until the answers arrive and is taken up by [`crate::save_job::tick`], the same lifecycle a
+/// design's host save runs on.
+pub(crate) struct WorkspaceSaving {
+    kind: WorkspaceSaveKind,
+    /// Where the manifest is written: the workspace's own file, a new file, or the first Save's
+    /// destination.
+    dest: String,
+    /// The active member to record once the save is durable.
+    active: Option<String>,
+    /// Member design writes in flight.
+    members: Vec<MemberWrite>,
+    /// The manifest write, started once every member write is acknowledged.
+    manifest: Option<Receiver<Result<(), String>>>,
+    /// The control reply, answered once the save is durable or has failed.
+    reply: Option<Sender<Value>>,
+    /// The workspace's member tabs close once the save is durable: the close prompt's Save answer
+    /// waits for the same durability as everything else, so a workspace never closes over a write
+    /// still in flight ([`answer_workspace_close`]).
+    close_after: bool,
+    /// The first member write that failed, kept across ticks. A member can fail while a sibling's
+    /// write is still in flight; the save must stay refused even once that sibling lands, so the
+    /// failure outlives the tick that saw it instead of dying with a local.
+    failure: Option<String>,
+}
+
+/// Start a browser workspace save: every dirty member design is prepared for an acknowledged write
+/// and the member writes begin at once. The manifest is held back until those writes are
+/// acknowledged ([`tick_workspace_saving`]). Refusals a synchronous save makes before writing anything
+/// — a busy member, a member that cannot be saved, a first Save onto a file that already exists — are
+/// made here, so they answer immediately and nothing is written. `reply`, when given, is answered by
+/// [`tick_workspace_saving`] once the save is durable or has failed, the way a design's host save
+/// answers its control caller. `close_after` closes the workspace's member tabs once the save is
+/// durable, for the close prompt's Save answer.
+pub(crate) fn start_workspace_save(
+    app: &mut SolveApp,
+    kind: WorkspaceSaveKind,
+    dest: String,
+    reply: Option<Sender<Value>>,
+    close_after: bool,
+) -> Result<(), String> {
+    if app.file_picker_busy() || app.docs.save_prompt_busy() || app.workspace_saving.is_some() {
+        return Err("a file operation is in progress".into());
+    }
+    if app.scwks.is_none() {
+        return Err("no workspace is open".into());
+    }
+    if dest.trim().is_empty() || dest.len() >= 4096 {
+        return Err("`path` must be a whole path, not blank and under 4096 bytes".into());
+    }
+    // The first Save makes a new workspace file; moving onto one that exists is Save As's business.
+    if kind == WorkspaceSaveKind::First && solidcraft_engine::io::vfs::exists(&dest) {
+        return Err(format!("a file is already there: {dest}"));
+    }
+    let members = prepare_member_writes(app)?;
+    let active = active_member_for_save(app, &kind);
+    app.workspace_saving = Some(WorkspaceSaving { kind, dest, active, members, manifest: None, reply, close_after, failure: None });
+    Ok(())
+}
+
+/// Prepare every dirty member design for an acknowledged write, refusing the save the way the
+/// synchronous browser path does when a member is busy, cannot be saved, or is refreshing an assembly.
+/// Each member's bytes come from a scratch copy prepared for a host save, so nothing reaches the
+/// engine's file queue: every write goes to host storage on its own, acknowledged.
+fn prepare_member_writes(app: &mut SolveApp) -> Result<Vec<MemberWrite>, String> {
+    if app.docs.save_prompt_busy() {
+        return Err("finish the save prompt before saving the workspace".into());
+    }
+    let member_paths: Vec<String> = match app.scwks.as_ref() {
+        Some(w) => w.members.iter().filter_map(|m| m.path.clone()).collect(),
+        None => return Ok(Vec::new()),
+    };
+    let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
+    let params = crate::toolbar::provenance_params(app);
+    let keep_print_faces = app.preferences.keep_print_faces;
+    let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
+    let mut writes = Vec::new();
+    for path in &member_paths {
+        let Some(session) = crate::documents::session_at(app, path) else { continue };
+        if !session.is_dirty() || session.unchanged_import() {
+            continue;
+        }
+        let (uid, document_id, name, previous_path, original_name) =
+            (session.uid, session.document_id.clone(), session.doc.name.clone(), session.path.clone(), session.doc.name.clone());
+        let busy = crate::save_job::host_pending(app, uid) || crate::save_job::host_path_pending(app, path);
+        let refusing = solidcraft_engine::save_all_skip_reason(session)
+            .or(refreshing_assembly
+                .as_deref()
+                .is_some_and(|asm| session.path.as_deref().is_some_and(|p| crate::documents::same_path(p, asm)))
+                .then_some("refreshing"))
+            .or(busy.then_some("busy"));
+        if let Some(reason) = refusing {
+            return Err(format!("member `{name}` was not saved ({reason}); the workspace is not saved"));
+        }
+        let mut copy = session.scratch();
+        copy.path.clone_from(&session.path);
+        copy.signing_allowed = true;
+        copy.keep_print_faces = keep_print_faces;
+        let (_, bytes) =
+            copy.prepare_host_save("file.save", &params).map_err(|e| format!("member `{name}` was not saved ({e}); the workspace is not saved"))?;
+        let copy_path = copy.path.clone().ok_or_else(|| format!("member `{name}` has no file to save"))?;
+        let done = persist(copy_path, bytes);
+        writes.push(MemberWrite { uid, document_id, previous_path, name, original_name, copy, done });
+    }
+    Ok(writes)
+}
+
+/// The active member a save records: the shown design when it is a member, else the held active one.
+/// The first Save leaves the active member as it was, the way the synchronous first-Save flow does.
+fn active_member_for_save(app: &SolveApp, kind: &WorkspaceSaveKind) -> Option<String> {
+    let w = app.scwks.as_ref()?;
+    match kind {
+        WorkspaceSaveKind::First => w.active.clone(),
+        WorkspaceSaveKind::Save | WorkspaceSaveKind::SaveAs => {
+            let shown = app.session.path.as_deref()?;
+            w.members
+                .iter()
+                .find(|m| m.path.as_deref().is_some_and(|p| crate::documents::same_path(p, shown)))
+                .map(|m| m.id.clone())
+                .or_else(|| w.active.clone())
+        }
+    }
+}
+
+/// Take up a browser workspace save: acknowledge each member design's write as the browser answers
+/// it and adopt the ones that landed, then — only once every member write is acknowledged — write the
+/// manifest. The workspace is clean only once the manifest's own write is acknowledged; a failed
+/// member or manifest write leaves it dirty and open exactly as it was, its members retryable, and
+/// answers the control reply with the error.
+pub(crate) fn tick_workspace_saving(app: &mut SolveApp) {
+    let Some(mut saving) = app.workspace_saving.take() else { return };
+    let mut pending = false;
+    let mut i = 0;
+    while i < saving.members.len() {
+        let result = match saving.members[i].done.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => {
+                pending = true;
+                i += 1;
+                continue;
+            }
+            Err(TryRecvError::Disconnected) => Err("the write to browser storage stopped".to_string()),
+        };
+        let member = saving.members.remove(i);
+        match result {
+            Ok(()) => adopt_member_on_ack(app, member),
+            Err(e) => {
+                saving.failure.get_or_insert_with(|| format!("member `{}` was not saved ({e}); the workspace is not saved", member.name));
+            }
+        }
+    }
+    if pending {
+        // A sibling write is still in flight. The failure recorded above lives in `saving`, so it
+        // survives this early return and the save stays refused once the last sibling's write lands.
+        app.workspace_saving = Some(saving);
+        return;
+    }
+    // A member write failed: the manifest is not written, so the workspace is not saved. Its member
+    // stays dirty and retryable; the ones that landed are already durable.
+    let failure = saving.failure.take();
+    if let Some(err) = failure {
+        finish_workspace_save(app, saving, Err(err));
+        return;
+    }
+    // Every member design is durable, or there was nothing to write: the manifest may go now.
+    if saving.manifest.is_none() {
+        match start_manifest_write(app, &saving.dest, saving.active.as_ref()) {
+            Ok(done) => saving.manifest = Some(done),
+            Err(e) => {
+                finish_workspace_save(app, saving, Err(e));
+                return;
+            }
+        }
+    }
+    let Some(manifest_done) = saving.manifest.take() else {
+        app.workspace_saving = Some(saving);
+        return;
+    };
+    match manifest_done.try_recv() {
+        Ok(Ok(())) => finish_workspace_save(app, saving, Ok(())),
+        Ok(Err(e)) => finish_workspace_save(app, saving, Err(format!("the workspace file was not saved ({e}); the workspace is not saved"))),
+        Err(TryRecvError::Empty) => {
+            saving.manifest = Some(manifest_done);
+            app.workspace_saving = Some(saving);
+        }
+        Err(TryRecvError::Disconnected) => finish_workspace_save(app, saving, Err("the write to browser storage stopped".into())),
+    }
+}
+
+/// Adopt a member design whose write the browser acknowledged: the member takes its saved state, so
+/// its work is now durable and its tab is clean, and its save is recorded the way a design's own save
+/// is. A member the user edited while its write was in flight keeps those edits unsaved.
+fn adopt_member_on_ack(app: &mut SolveApp, member: MemberWrite) {
+    let MemberWrite { uid, document_id, previous_path, original_name, copy, .. } = member;
+    if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, uid, &document_id) {
+        owner.adopt_host_save(&copy, &original_name);
+    }
+    crate::save_job::adopt_saved_metadata(app, uid, &document_id, previous_path);
+}
+
+/// Start the manifest write: the bytes are built from the held workspace and handed to host storage,
+/// which acknowledges them like any other write.
+fn start_manifest_write(app: &SolveApp, dest: &str, active: Option<&String>) -> Result<Receiver<Result<(), String>>, String> {
+    let bytes = build_workspace_manifest(app, dest, active)?;
+    let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
+    Ok(persist(dest.to_string(), bytes))
+}
+
+/// The manifest bytes a browser workspace save writes: the held workspace as the record's own model,
+/// every member path made whole against `dest` by the one rule every link follows, the active member
+/// recorded, and the record's rules checked first — exactly what the file-backed commands would have
+/// written, so the save's provenance and semantics are unchanged.
+fn build_workspace_manifest(app: &SolveApp, dest: &str, active: Option<&String>) -> Result<Vec<u8>, String> {
+    let w = app.scwks.as_ref().ok_or("no workspace is open")?;
+    let mut manifest = manifest_of(w)?;
+    for member in &mut manifest.members {
+        if let Some(path) = &member.path {
+            member.path = Some(solidcraft_engine::cmd::stored(Some(dest), std::path::Path::new(path)));
+        }
+    }
+    if let Some(active) = active {
+        manifest.active = Some(ids::decode(active).ok_or_else(|| format!("the active member id is not a member id: {active}"))?);
+    }
+    manifest.validate().map_err(|e| e.to_string())?;
+    solidcraft_engine::io::write_workspace(&manifest).map_err(|e| format!("{dest}: {e}"))
+}
+
+/// End a browser workspace save. On success the workspace is clean, takes its new backing path when
+/// the save moved it, records the active member, and becomes recent; the control reply, if any, says
+/// the save is durable. On failure the workspace stays dirty and open exactly as it was — its members
+/// retryable, the manifest unwritten — and the control reply, if any, carries the error.
+fn finish_workspace_save(app: &mut SolveApp, saving: WorkspaceSaving, result: Result<(), String>) {
+    let WorkspaceSaving { kind, dest, active, members: _, manifest: _, reply, close_after, failure: _ } = saving;
+    match result {
+        Ok(()) => {
+            if let Some(w) = app.scwks.as_mut() {
+                if !matches!(kind, WorkspaceSaveKind::Save) {
+                    w.path = Some(dest.clone());
+                }
+                w.dirty = false;
+                if let Some(active) = active {
+                    w.active = Some(active);
+                }
+                // The save wrote member files and the manifest: presence checks asked for before this
+                // are stale.
+                w.bump_check();
+            }
+            // A saved workspace is recent, the way a saved design is.
+            app.home.add_recent(&dest);
+            let value = match kind {
+                WorkspaceSaveKind::SaveAs => {
+                    let (id, name, member_count) =
+                        app.scwks.as_ref().map_or((String::new(), String::new(), 0), |w| (w.id.clone(), w.name.clone(), w.members.len()));
+                    json!({"id": id, "name": name, "path": dest, "member_count": member_count})
+                }
+                WorkspaceSaveKind::Save | WorkspaceSaveKind::First => json!({"saved": true, "path": dest}),
+            };
+            if let Some(reply) = reply {
+                let _ = reply.send(json!({"ok": true, "result": value}));
+            }
+            // The close prompt's Save: the write is durable, so the workspace's member tabs close
+            // with it — clean now that their writes are acknowledged, or asked about if one was
+            // edited while the save was in flight. A failure never reaches here: the close simply
+            // does not happen.
+            if close_after {
+                let member_paths = member_paths_of(app);
+                if let Err(e) = close_member_tabs(app, &member_paths) {
+                    app.set_status(e, true);
+                }
+            }
+        }
+        Err(e) => {
+            app.set_status(e.clone(), true);
+            if let Some(reply) = reply {
+                let _ = reply.send(json!({"ok": false, "error": e}));
+            }
+        }
+    }
+}
+
+/// A browser member creation under way. The blank design's file is written exclusively through host
+/// storage — the storage's own state is asked, so a file another page created since this page started
+/// is seen — and the member is recorded only once that write is acknowledged, so a member is never
+/// recorded over a file the storage already held. It is held on [`SolveApp`] until the answer arrives
+/// and is taken up by [`crate::save_job::tick`], the same lifecycle a design's host save runs on.
+pub(crate) struct MemberCreating {
+    ws_path: String,
+    kind: String,
+    name: String,
+    /// The derived file the member sits beside the workspace.
+    dest: String,
+    /// The blank design's tab, found by its session identity when the write is answered.
+    uid: u64,
+    document_id: String,
+    /// The scratch copy the bytes came from: its saved state is adopted once the write lands.
+    copy: Session,
+    done: Receiver<Result<(), String>>,
+    /// The control reply, answered once the member is recorded or the creation refused.
+    reply: Option<Sender<Value>>,
+}
+
+/// Start a browser member creation: the blank design opens in a tab of its own and its bytes come
+/// from a scratch copy prepared for a host write — nothing reaches the engine's file queue — and the
+/// host's exclusive create is asked for, refusing a file the storage already holds. The member is
+/// recorded ([`tick_member_creating`]) only once that write is acknowledged, so a member is never
+/// recorded over a file the create refused. The synchronous refusals — a busy operation, a disk
+/// workspace, a path already in the session's view — are made here, so they answer immediately and
+/// nothing is written. `reply`, when given, is answered once the member is recorded or the creation
+/// refused, the way a design's host save answers its control caller.
+pub(crate) fn start_member_create(app: &mut SolveApp, ws_path: String, kind: String, name: String, reply: Option<Sender<Value>>) -> Result<(), String> {
+    if app.file_picker_busy() || app.docs.save_prompt_busy() || app.member_creating.is_some() || app.workspace_saving.is_some() {
+        return Err("a file operation is in progress".into());
+    }
+    if app.scwks.is_none() {
+        return Err("no workspace is open".into());
+    }
+    let dest = new_member_file_path(&ws_path, &kind, &name)?;
+    // A blank design of its own, shown, as the synchronous create opens it; its bytes come from a
+    // scratch copy, so the engine's file queue never sees the write.
+    app.run("file.new", json!({"new_tab": true, "name": name.clone()})).map_err(|e| e.to_string())?;
+    let (uid, document_id) = (app.session.uid, app.session.document_id.clone());
+    let mut copy = app.session.scratch();
+    copy.path = Some(dest.clone());
+    copy.signing_allowed = true;
+    copy.keep_print_faces = app.preferences.keep_print_faces;
+    let params = crate::toolbar::provenance_params(app);
+    let (_, bytes) = copy.prepare_host_save("file.save", &params).map_err(|e| format!("member `{name}` was not created ({e})"))?;
+    let create = app.services.create_new_file.as_ref().ok_or("no host file creation")?;
+    let done = create(dest.clone(), bytes);
+    app.member_creating = Some(MemberCreating { ws_path, kind, name, dest, uid, document_id, copy, done, reply });
+    Ok(())
+}
+
+/// Take up a browser member creation: once the host's exclusive create has been answered, the member
+/// is recorded (or the refusal is reported). The write in flight keeps the creation pending across
+/// ticks, the way a workspace save's writes do.
+pub(crate) fn tick_member_creating(app: &mut SolveApp) {
+    let Some(creating) = app.member_creating.take() else { return };
+    let result = match creating.done.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => {
+            app.member_creating = Some(creating);
+            return;
+        }
+        Err(TryRecvError::Disconnected) => Err("the write to browser storage stopped".to_string()),
+    };
+    finish_member_create(app, creating, result);
+}
+
+/// End a browser member creation. On success the tab takes its saved state — its work is durable, its
+/// tab clean — the member is recorded in the manifest exactly as the synchronous create records it,
+/// and the reply (when given) carries the engine's answer. On refusal the member is not recorded, the
+/// blank tab is closed when it still holds nothing, and the reply (when given) carries the error: the
+/// file the storage already held is never touched.
+fn finish_member_create(app: &mut SolveApp, creating: MemberCreating, result: Result<(), String>) {
+    let MemberCreating { ws_path, kind, name, dest, uid, document_id, copy, reply, done: _ } = creating;
+    match result {
+        Ok(()) => {
+            if let Some((_, owner)) = crate::documents::session_by_uid_mut(app, uid, &document_id) {
+                owner.adopt_host_save(&copy, &name);
+            }
+            crate::save_job::adopt_saved_metadata(app, uid, &document_id, None);
+            match record_member(app, &ws_path, &kind, &name, &dest) {
+                Ok(value) => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(json!({"ok": true, "result": value}));
+                    }
+                }
+                Err(e) => {
+                    app.set_status(e.clone(), true);
+                    if let Some(reply) = reply {
+                        let _ = reply.send(json!({"ok": false, "error": e}));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            close_refused_member_tab(app, uid, &document_id);
+            let e = format!("member `{name}` was not created ({e}); the workspace is unchanged");
+            app.set_status(e.clone(), true);
+            if let Some(reply) = reply {
+                let _ = reply.send(json!({"ok": false, "error": e}));
+            }
+        }
+    }
+}
+
+/// Close the blank tab a refused creation opened, when it still holds that blank design and nothing
+/// has been edited into it: a refusal leaves no stray tab, and never one holding the user's work. A
+/// tab the user has moved on from or edited is left exactly as it is.
+fn close_refused_member_tab(app: &mut SolveApp, uid: u64, document_id: &str) {
+    let blank = |s: &Session| !s.is_dirty() && s.path.is_none() && s.doc.features.is_empty();
+    if app.session.uid == uid && app.session.document_id == document_id && blank(&app.session) {
+        crate::documents::close(app, app.docs.active, true);
+    }
 }
 
 /// `workspace.close`: a workspace that has never been saved asks first ([`close_unsaved`]); one
@@ -1090,6 +1806,16 @@ pub(crate) fn answer_workspace_close(app: &mut SolveApp, answer: Answer) {
             let default = first_save_default_name(app);
             app.pick_save(&default, &[solidcraft_engine::io::WORKSPACE_EXT], |app, chosen| {
                 let Some(path) = chosen else { return };
+                // The browser's first Save goes through host storage and is durable before the
+                // close: the save starts here and [`tick_workspace_saving`] completes it, closing
+                // the member tabs only once the manifest write is acknowledged. The native one
+                // writes synchronously, as it always has.
+                if app.services.persist_design.is_some() {
+                    if let Err(e) = start_workspace_save(app, WorkspaceSaveKind::First, path, None, true) {
+                        app.set_status(e, true);
+                    }
+                    return;
+                }
                 if let Err(e) = first_save(app, &path) {
                     app.set_status(e, true);
                     return;
@@ -1377,6 +2103,206 @@ mod tests {
         assert!(h.app.run("workspace.open", json!({"path": corrupt})).is_err());
         assert!(h.app.scwks.is_none(), "no workspace is held after a refusal");
         assert_eq!(h.app.session.uid, before, "the open design is untouched");
+    }
+
+    /// A workspace a user opens is recent, the way a design is: the Start page lists it, so it can
+    /// be opened again from there.
+    #[test]
+    fn opening_a_workspace_makes_it_recent() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, _present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        assert!(h.app.home.recent.iter().any(|p| crate::documents::same_path(p, &ws)), "the workspace is recent");
+    }
+
+    /// One workspace is open at a time: opening another while one is open is refused, keeping the
+    /// open workspace and its tabs, and the reason says why.
+    #[test]
+    fn opening_another_workspace_is_refused_while_one_is_open() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, _present) = write_workspace(&h, true);
+        let second = make_workspace(&h, "second.scwks");
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let err = h.app.run("workspace.open", json!({"path": second})).unwrap_err();
+        assert!(err.contains("close the open workspace"), "{err}");
+        assert!(h.app.scwks.as_ref().is_some_and(|w| w.path.as_deref() == Some(ws.as_str())), "the open workspace is kept");
+    }
+
+    /// Reopening the workspace that is already open re-reads it in place: the manifest is taken
+    /// from the file again, the member tabs are the same workspace's and are kept, and no second
+    /// workspace state is made.
+    #[test]
+    fn reopening_the_same_workspace_refreshes_it_in_place() {
+        let mut h = Harness::new();
+        let (ws, present_id, _missing_id, present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        assert!(crate::documents::uses_file(&h.app, &present));
+        let tabs_before = h.app.docs.count();
+        // The manifest changes behind the app's back: a member is added to the file.
+        add_member_engine(&ws, "assembly", "Added", None);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let w = h.app.scwks.as_ref().expect("the workspace is open");
+        assert_eq!(w.members.len(), 3, "the re-read manifest holds the added member");
+        assert!(w.members.iter().any(|m| m.name == "Added"));
+        assert!(w.members.iter().any(|m| m.id == present_id));
+        assert_eq!(h.app.docs.count(), tabs_before, "the member tabs are kept, not duplicated");
+        assert!(crate::documents::uses_file(&h.app, &present));
+    }
+
+    /// `doc.open` on a workspace file opens the workspace, not a design: the window intercepts it
+    /// the way it answers `document.list`, and the engine's `doc.open` — which refuses a `.scwks` —
+    /// never runs.
+    #[test]
+    fn doc_open_on_a_workspace_file_opens_the_workspace() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, present) = write_workspace(&h, true);
+        h.app.run("doc.open", json!({"path": ws})).unwrap();
+        assert!(h.app.scwks.as_ref().is_some_and(|w| w.path.as_deref() == Some(ws.as_str())), "the workspace opened");
+        assert!(crate::documents::uses_file(&h.app, &present), "the active member opened in a tab");
+        assert!(!crate::documents::uses_file(&h.app, &ws), "the workspace itself is never a design tab");
+    }
+
+    /// A `.scwks` opened interactively — the Start page's Open, a recent entry, a dropped file —
+    /// all come through `file_load::begin`, and the window answers it as a workspace, never as a
+    /// design to load.
+    #[test]
+    fn an_interactively_opened_workspace_opens_as_a_workspace() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, present) = write_workspace(&h, true);
+        crate::file_load::begin(&mut h.app, &ws, false);
+        let w = h.app.scwks.as_ref().expect("the workspace is open");
+        assert_eq!(w.path.as_deref(), Some(ws.as_str()));
+        assert!(crate::documents::uses_file(&h.app, &present), "the active member opened in a tab");
+        assert!(!crate::documents::uses_file(&h.app, &ws), "the workspace itself is never a design tab");
+    }
+
+    /// Wait for the workspace's member checks to answer (tests only): the thread's stat lands
+    /// asynchronously, and the assertions below need the generation's batch settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn settle_member_checks(h: &mut Harness) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            crate::scwks::ask_member_presence(&mut h.app, &h.ctx);
+            let pending = h.app.scwks.as_ref().is_some_and(|w| !w.check_rx.is_empty());
+            if !pending {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the member checks did not answer");
+    }
+
+    /// A member's file that goes missing while the workspace is open is found off the window
+    /// thread — the save's re-check, not a stat on the frame — and the tree's flag and the missing
+    /// names follow the answer. The other members stay as they were.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_member_file_that_goes_missing_is_found_off_the_thread() {
+        let mut h = Harness::new();
+        let (ws, present_id, _missing_id, present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        settle_member_checks(&mut h);
+        let member = |h: &Harness, id: &str| h.app.scwks.as_ref().unwrap().members.iter().find(|m| m.id == id).unwrap().exists;
+        assert!(member(&h, &present_id), "the file is there at the open's check");
+        // The file goes away while the app runs; the save re-checks presence off the thread.
+        std::fs::remove_file(&present).unwrap();
+        h.app.run("workspace.save", json!({"path": ws})).unwrap();
+        settle_member_checks(&mut h);
+        assert!(!member(&h, &present_id), "the missing file is found off the thread");
+        let w = h.app.scwks.as_ref().unwrap();
+        assert!(w.missing.iter().any(|name| name == "Present"), "the missing name is reported: {:?}", w.missing);
+        // The member that was missing all along is still missing, and its design stays closed.
+        assert!(!member(&h, &_missing_id));
+    }
+
+    /// A generation's members are asked for once: once the batch has settled, the next frames do
+    /// not stat the same files again — an open workspace does not check its members every frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn presence_checks_are_asked_once_per_generation() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, _present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        settle_member_checks(&mut h);
+        let checked = h.app.scwks.as_ref().unwrap().checked.len();
+        assert_eq!(checked, 2, "both members were asked for in the open's generation");
+        // More frames with nothing changed: no new batch is asked for.
+        for _ in 0..5 {
+            crate::scwks::ask_member_presence(&mut h.app, &h.ctx);
+        }
+        assert!(h.app.scwks.as_ref().unwrap().check_rx.is_empty(), "no second batch for a settled generation");
+        assert_eq!(h.app.scwks.as_ref().unwrap().checked.len(), 2);
+    }
+
+    /// An answer from an older generation is dropped: a member operation between the ask and the
+    /// answer must not let the stale result overwrite the newer truth the held state carries.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_stale_presence_answer_is_dropped() {
+        let mut h = Harness::new();
+        let (ws, present_id, _missing_id, _present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        settle_member_checks(&mut h);
+        // A check in flight from the settled generation answers "the file is gone" — injected
+        // here, so the drop is deterministic rather than a race with the thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stale = h.app.scwks.as_ref().unwrap().check_generation;
+        h.app.scwks.as_mut().unwrap().check_rx.push(rx);
+        tx.send((stale, vec![(present_id.clone(), false)])).unwrap();
+        // The generation moves on before the answer is drained, and every member is settled in it:
+        // the stale answer is the only thing that could change the held state, and it must not.
+        {
+            let w = h.app.scwks.as_mut().unwrap();
+            w.check_generation += 1;
+            w.checked.insert(present_id.clone());
+        }
+        crate::scwks::ask_member_presence(&mut h.app, &h.ctx);
+        let member = h.app.scwks.as_ref().unwrap().members.iter().find(|m| m.id == present_id).unwrap();
+        assert!(member.exists, "the stale answer did not overwrite the held truth");
+        assert!(h.app.scwks.as_ref().unwrap().check_rx.is_empty(), "the stale receiver is dropped with its answer");
+    }
+
+    /// A member is found by the path its tab holds: the member's own path verbatim answers even
+    /// when another member comes before it — the text pass the tab strip's frame takes.
+    #[test]
+    fn a_member_is_found_by_its_path_verbatim_even_when_another_member_comes_first() {
+        let mut h = Harness::new();
+        let ws = make_workspace(&h, "verbatim.scwks");
+        add_member_engine(&ws, "part_studio", "First", None);
+        let second = write_member_design(&h, "second.sc");
+        let second_id = add_member_engine(&ws, "part_studio", "Second", Some(&second));
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let member = crate::scwks::member_at_path(&h.app, &second).expect("the member is in the open workspace");
+        assert_eq!(member.id, second_id);
+        assert_eq!(member.name, "Second");
+        assert!(member.exists, "the member's file is on disk");
+    }
+
+    /// A spelling that is one file on disk but not in text still finds its member: the scan behind
+    /// the verbatim pass decides it the way it always has, through the one rule paths are compared by.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_equivalent_spelling_of_a_member_path_still_finds_the_member() {
+        let mut h = Harness::new();
+        let (ws, present_id, _missing_id, present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let name = std::path::Path::new(&present).file_name().expect("the member file has a name");
+        let dotted = h.dir.join(".").join(name);
+        let dotted = dotted.to_str().expect("the path is utf-8").to_string();
+        assert_ne!(dotted, present, "the spelling is not the member's verbatim path");
+        let member = crate::scwks::member_at_path(&h.app, &dotted).expect("the spelling names one of the members' files");
+        assert_eq!(member.id, present_id);
+    }
+
+    /// A design that is not a member is none, by any spelling: the verbatim pass finds no member's
+    /// own path and the scan finds no member one file with, so the design keeps its own state.
+    #[test]
+    fn a_file_that_is_not_a_member_is_none() {
+        let mut h = Harness::new();
+        let (ws, _present_id, _missing_id, _present) = write_workspace(&h, true);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let other = write_member_design(&h, "other.sc");
+        assert!(crate::scwks::member_at_path(&h.app, &other).is_none(), "a design outside the workspace is not a member");
     }
 
     /// A workspace file with no members, saved at `name` in the harness folder. Returns its path.
@@ -2320,5 +3246,593 @@ mod tests {
         h.settle();
         assert!(crate::documents::uses_file(&h.app, &two), "the member's design opened");
         assert_eq!(h.app.scwks.as_ref().unwrap().active.as_deref(), Some(id2.as_str()), "the opened member is the active one");
+    }
+
+    /// One write a browser workspace save handed to host storage: the path, the bytes, and the channel
+    /// the browser's storage worker would answer on. A test answers it to stand in for the write
+    /// landing (`Ok`) or failing (`Err`).
+    type HostWrite = (String, Vec<u8>, std::sync::mpsc::Sender<Result<(), String>>);
+
+    /// The browser host stand-in: its presence switches the save flow to the browser's, the way the
+    /// web app's service does. Each write is recorded — path, bytes and the answer channel — and the
+    /// tests answer the writes themselves through each [`HostWrite`]'s channel, which is how the
+    /// acknowledgement a real browser storage worker sends is exercised rather than bypassed. It writes
+    /// nothing to disk on purpose: a browser's storage is not the file system the native
+    /// changed-on-disk check watches, so a stand-in that wrote member files would make the next save
+    /// refuse them as changed on disk. What a save made durable is read back by answering its writes;
+    /// the lifecycle test puts a finished manifest on disk itself to reopen from.
+    fn browser_host(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<HostWrite>>> {
+        let writes = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pending = writes.clone();
+        h.app.services.persist_design = Some(Box::new(move |path, bytes| {
+            let (send, receive) = std::sync::mpsc::channel();
+            pending.borrow_mut().push((path, bytes, send));
+            receive
+        }));
+        writes
+    }
+
+    /// The browser host stand-in for creating one new file: its presence switches the new-member flow
+    /// to the browser's deferred, exclusive create. Each creation is recorded — path, bytes and the
+    /// answer channel — and the tests answer the creations themselves through each channel, which is
+    /// how the refusal of a file storage already holds, and the recording of a member once its file is
+    /// durable, are told apart from the synchronous path.
+    fn browser_create_host(h: &mut Harness) -> std::rc::Rc<std::cell::RefCell<Vec<HostWrite>>> {
+        let creations = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let pending = creations.clone();
+        h.app.services.create_new_file = Some(Box::new(move |path, bytes| {
+            let (send, receive) = std::sync::mpsc::channel();
+            pending.borrow_mut().push((path, bytes, send));
+            receive
+        }));
+        creations
+    }
+
+    /// The file a new member gets is made deterministically: the workspace's stem, the member's name
+    /// made safe for a file name, and the kind's extension — and two members of one workspace never
+    /// share a file.
+    #[test]
+    fn a_new_member_file_is_made_from_the_workspace_and_member_names() {
+        let h = Harness::new();
+        let ws = h.dir.join("proj.scwks");
+        let ws = ws.to_str().unwrap().to_string();
+        let bracket = super::derive_member_path(&ws, "Bracket", "sc").unwrap();
+        let plate = super::derive_member_path(&ws, "Plate", "sc").unwrap();
+        assert_eq!(bracket, h.dir.join("proj-Bracket.sc").to_string_lossy());
+        assert_eq!(plate, h.dir.join("proj-Plate.sc").to_string_lossy());
+        assert_ne!(bracket, plate, "two members never share a file");
+        let drawn = super::derive_member_path(&ws, "Sheet 1", "scdwgt").unwrap();
+        assert!(drawn.ends_with("proj-Sheet 1.scdwgt"), "{drawn}");
+    }
+
+    /// A member name a file name cannot hold is made safe before it becomes a file name.
+    #[test]
+    fn a_member_name_is_made_safe_for_a_file_name() {
+        let h = Harness::new();
+        let ws = h.dir.join("proj.scwks");
+        let ws = ws.to_str().unwrap().to_string();
+        let path = super::derive_member_path(&ws, "Br/ack:et*x", "sc").unwrap();
+        assert!(path.ends_with("proj-Bracketx.sc"), "{path}");
+    }
+
+    /// A file already at the derived path is refused, so creating a member never overwrites a file —
+    /// asked of the storage in use, as the browser's own files answer like the disk's.
+    #[test]
+    fn a_new_member_is_refused_when_its_file_is_already_there() {
+        let h = Harness::new();
+        let ws = h.dir.join("proj.scwks");
+        let ws = ws.to_str().unwrap().to_string();
+        let taken = h.dir.join("proj-Bracket.sc");
+        std::fs::write(&taken, b"another design").unwrap();
+        let err = super::derive_member_path(&ws, "Bracket", "sc").unwrap_err();
+        assert!(err.contains("already"), "{err}");
+        assert_eq!(std::fs::read(&taken).unwrap(), b"another design", "the file is untouched");
+    }
+
+    /// A workspace the browser keeps on the computer's disk is one file handle: it is told apart
+    /// from the browser's own files and from an ordinary disk path, and its refusal names the way out.
+    #[test]
+    fn a_disk_workspace_is_told_apart_and_its_refusal_names_the_way_out() {
+        assert!(super::is_browser_disk_workspace("/disk/abc123/proj.scwks"));
+        assert!(!super::is_browser_disk_workspace("/opfs/proj.scwks"));
+        assert!(!super::is_browser_disk_workspace("/home/user/proj.scwks"));
+        let refusal = super::disk_workspace_member_refusal();
+        assert!(refusal.contains("Save As"), "{refusal}");
+        assert!(refusal.contains("browser storage"), "{refusal}");
+    }
+
+    /// A workspace save in the browser is answered once its writes are durable: the dirty member
+    /// design's write is acknowledged first — only then is the member clean — and the manifest's write
+    /// is acknowledged last, so the workspace is clean only over a manifest that landed.
+    #[test]
+    fn a_browser_workspace_save_saves_the_dirty_member_designs() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        let before = std::fs::read(&one).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        assert!(h.app.session.is_dirty(), "the member design holds work");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace holds unsaved member work");
+        let reply = h.app.run("workspace.save", json!({})).unwrap();
+        assert_eq!(reply["saving"], json!(true), "the save is under way, answered once its writes are durable");
+        // The member design's write is in flight; the manifest waits for it. Answer the member.
+        let (member_path, member_bytes, member_done) = writes.borrow_mut().remove(0);
+        assert_eq!(member_path, one, "the member's own file is the one written");
+        assert_ne!(member_bytes, before, "the write carries the member's new work");
+        member_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty(), "the member design took its saved state once acknowledged");
+        // The manifest's write begins only now that the member is durable; answer it.
+        let (manifest_path, manifest_bytes, manifest_done) = writes.borrow_mut().remove(0);
+        assert_eq!(manifest_path, ws, "the manifest is written to the workspace's own file");
+        assert!(!manifest_bytes.is_empty(), "the manifest carries bytes");
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace is clean once its writes are durable");
+    }
+
+    /// A browser member whose file the browser's storage already holds is refused — the case where
+    /// the session's own files view never learned of the file (one another tab created after startup)
+    /// and the exclusive create asks the storage itself: the member is not recorded over the file
+    /// that is there, the refusal is reported, and nothing is written.
+    #[test]
+    fn a_browser_member_whose_file_storage_already_holds_is_refused() {
+        let mut h = Harness::new();
+        let creations = browser_create_host(&mut h);
+        let (ws, _id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let members_before = h.app.scwks.as_ref().unwrap().members.len();
+        // The session's view holds no such file, so the synchronous derive passes...
+        let derived = super::new_member_file_path(&ws, "part_studio", "Bracket").unwrap();
+        assert!(!std::path::Path::new(&derived).exists(), "the session's own view holds no such file");
+        // ...and the create is under way, answered once the browser's write is.
+        let reply = h.app.run("workspace.add_member", json!({"path": ws, "kind": "part_studio", "name": "Bracket"})).unwrap();
+        assert_eq!(reply["creating"], json!(true), "the create is under way, answered once its write is");
+        let (path, _bytes, done) = creations.borrow_mut().remove(0);
+        assert_eq!(path, derived, "the exclusive create is asked for the derived file");
+        // The browser's storage holds the file: the create is refused.
+        done.send(Err(format!("a file is already there: {derived}"))).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert_eq!(h.app.scwks.as_ref().unwrap().members.len(), members_before, "the member is not recorded over the file");
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2), "the refusal is reported");
+        assert!(!std::path::Path::new(&derived).exists(), "the refused create wrote nothing");
+    }
+
+    /// A browser member is recorded once the browser's exclusive create lands: the file is in storage,
+    /// the write is acknowledged, and the member joins the manifest the way the synchronous create
+    /// records it.
+    #[test]
+    fn a_browser_member_is_recorded_once_its_file_is_created() {
+        let mut h = Harness::new();
+        let creations = browser_create_host(&mut h);
+        let (ws, _id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let reply = h.app.run("workspace.add_member", json!({"path": ws, "kind": "part_studio", "name": "Bracket"})).unwrap();
+        assert_eq!(reply["creating"], json!(true));
+        let (path, bytes, done) = creations.borrow_mut().remove(0);
+        // The exclusive create lands: the file is in storage (here, on disk, as the native files view
+        // reads it) and the write is acknowledged.
+        std::fs::write(&path, &bytes).unwrap();
+        done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let members = &h.app.scwks.as_ref().unwrap().members;
+        assert!(members.iter().any(|m| m.name == "Bracket"), "the member is recorded once the file is durable");
+    }
+
+    /// A browser member create is refused while another is under way: one file operation runs at a
+    /// time, and the refused create asks the browser for nothing.
+    #[test]
+    fn a_browser_member_create_is_refused_while_another_is_under_way() {
+        let mut h = Harness::new();
+        let creations = browser_create_host(&mut h);
+        let (ws, _id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        // The first create is under way: its answer has not arrived, as a slow browser write does.
+        h.app.run("workspace.add_member", json!({"path": ws, "kind": "part_studio", "name": "Bracket"})).unwrap();
+        assert!(h.app.member_creating.is_some(), "the first create is under way");
+        // A second is refused while the first is in flight.
+        let err = h.app.run("workspace.add_member", json!({"path": ws, "kind": "part_studio", "name": "Plate"})).unwrap_err();
+        assert!(err.contains("file operation"), "{err}");
+        assert_eq!(creations.borrow().len(), 1, "the refused create asked the browser for nothing");
+    }
+
+    /// A member whose browser save is already running refuses the workspace save, as the native path
+    /// refuses a busy tab: the manifest must not be written while a member's work is in flight.
+    #[test]
+    fn a_browser_workspace_save_is_refused_while_a_member_is_still_saving() {
+        let mut h = Harness::new();
+        browser_host(&mut h);
+        let (ws, id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let manifest_before = std::fs::read(&ws).unwrap();
+        // The member's own save starts and its answer never arrives, as a slow browser write does.
+        assert!(crate::save_job::start(&mut h.app, "file.save", json!({})), "the member's save began");
+        let err = h.app.run("workspace.save", json!({})).unwrap_err();
+        assert!(err.contains("member"), "{err}");
+        assert!(err.contains("busy"), "{err}");
+        assert_eq!(std::fs::read(&ws).unwrap(), manifest_before, "the manifest was not rewritten");
+    }
+
+    /// A browser workspace save whose member write fails is not a success: the member's work stays
+    /// unsaved and retryable, the workspace stays dirty over it, the manifest is never written, and
+    /// the failure is reported.
+    #[test]
+    fn a_browser_workspace_save_whose_member_write_fails_leaves_the_workspace_dirty() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        let manifest_before = std::fs::read(&ws).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        assert!(h.app.session.is_dirty(), "the member design holds work");
+        h.app.run("workspace.save", json!({})).unwrap();
+        // The member's write fails: nothing about the save may be taken as durable.
+        let (_path, _bytes, done) = writes.borrow_mut().remove(0);
+        done.send(Err("permission denied".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty(), "the member's work is not durable, so it stays unsaved");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace stays dirty over a member that did not save");
+        assert!(writes.borrow().is_empty(), "the manifest write never began");
+        assert_eq!(std::fs::read(&ws).unwrap(), manifest_before, "the manifest was not written");
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the failure is reported");
+    }
+
+    /// A browser workspace save whose manifest write fails is not reported as saved, even though the
+    /// member design's write landed: the member stays durable, the workspace stays open, and the
+    /// failure is reported.
+    #[test]
+    fn a_browser_workspace_save_whose_manifest_write_fails_is_not_reported_as_saved() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        h.app.run("workspace.save", json!({})).unwrap();
+        // The member's write lands: its work is durable and its tab clean.
+        let (_, _, member_done) = writes.borrow_mut().remove(0);
+        member_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty(), "the member design is durable");
+        // The manifest's write begins now and fails: the save is not reported as done.
+        let (_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        manifest_done.send(Err("the manifest could not be written".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty(), "the member that landed stays durable");
+        assert!(h.app.scwks.is_some(), "the workspace stays open over a failed manifest write");
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the failed save is reported");
+    }
+
+    /// A browser workspace save retries cleanly after a failed write: the retry, answered successfully,
+    /// makes the member clean and the workspace saved.
+    #[test]
+    fn a_browser_workspace_save_retries_after_a_failed_write() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        // The first save's member write fails: the workspace stays dirty and retryable.
+        h.app.run("workspace.save", json!({})).unwrap();
+        let (_, _, done) = writes.borrow_mut().remove(0);
+        done.send(Err("the storage is full".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(h.app.session.is_dirty(), "the failed save leaves the member's work unsaved");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the failed save leaves the workspace dirty");
+        // The retry: the same member, answered successfully this time, saves the workspace.
+        h.app.run("workspace.save", json!({})).unwrap();
+        let (_, _bytes, member_done) = writes.borrow_mut().remove(0);
+        member_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let (_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.session.is_dirty(), "the member took its saved state on the retry");
+        assert!(!h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the retry saves the workspace");
+    }
+
+    /// A browser workspace save of two dirty members is partial when one write fails: the member whose
+    /// write landed is durable and clean, the member whose write failed stays dirty, the workspace
+    /// stays dirty over it, and the manifest is never written.
+    #[test]
+    fn a_browser_workspace_save_of_two_members_is_partial_when_one_write_fails() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, id2, one, two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id2).unwrap();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+        assert!(h.app.session.is_dirty(), "the shown member holds work");
+        h.app.run("workspace.save", json!({})).unwrap();
+        assert_eq!(writes.borrow().len(), 2, "both dirty members are written");
+        // The first member's write fails; the second's lands.
+        let (first_path, _bytes, first_done) = writes.borrow_mut().remove(0);
+        assert_eq!(first_path, one, "members are written in their held order");
+        first_done.send(Err("this member's write failed".into())).unwrap();
+        let (second_path, _bytes, second_done) = writes.borrow_mut().remove(0);
+        assert_eq!(second_path, two);
+        second_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        // The failed member stays dirty and retryable; the landed member is durable and clean.
+        let failed = crate::documents::session_at(&h.app, &one).expect("the failed member's tab is open");
+        assert!(failed.is_dirty(), "the member whose write failed stays unsaved");
+        assert!(!h.app.session.is_dirty(), "the member whose write landed is clean");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace stays dirty over the failed member");
+        assert!(writes.borrow().is_empty(), "the manifest write never began");
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the partial failure is reported");
+    }
+
+    /// The browser's whole lifecycle: create, add members, first Save, close, reopen — every member
+    /// resolves to its file with its name, kind and the active member intact; a changed member saves
+    /// and the others stay exactly as they were. Each save is answered once its writes are durable.
+    #[test]
+    fn the_browser_lifecycle_saves_reopens_and_keeps_members_apart() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        h.app.run("workspace.new", json!({"name": "Life"})).unwrap();
+        let bracket_file = write_member_design(&h, "bracket.sc");
+        let plate_file = write_member_design(&h, "plate.sc");
+        let bracket =
+            h.app.run("workspace.add_member", json!({"kind": "part_studio", "name": "Bracket", "file": bracket_file})).unwrap()["member"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string();
+        h.app.run("workspace.add_member", json!({"kind": "part_studio", "name": "Plate", "file": plate_file})).unwrap();
+        h.app.run("workspace.set_active", json!({"id": bracket})).unwrap();
+        let dest = h.dir.join("life.scwks");
+        let dest = dest.to_str().unwrap().to_string();
+        let reply = h.app.run("workspace.save", json!({"path": dest})).unwrap();
+        assert_eq!(reply["saving"], json!(true), "the first Save is under way, answered once durable");
+        // The members were only just added, not dirty: the first Save writes the manifest alone, which
+        // the tick starts once nothing else is in flight.
+        crate::save_job::tick(&mut h.app, false);
+        let (manifest_path, manifest_bytes, manifest_done) = writes.borrow_mut().remove(0);
+        assert_eq!(manifest_path, dest, "the first Save writes the manifest to its destination");
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.scwks.as_ref().unwrap().dirty, "the workspace is clean once the manifest is durable");
+        // The stand-in puts nothing on disk; lay the acknowledged manifest down so the reopen reads
+        // what the save made durable.
+        std::fs::write(&dest, &manifest_bytes).unwrap();
+        // Close: the member tabs are clean, so the close runs without prompts.
+        h.app.run("workspace.close", json!({})).unwrap();
+        assert!(h.app.scwks.is_none(), "the workspace is closed");
+        // Reopen: every member resolves to its file.
+        h.app.run("workspace.open", json!({"path": dest})).unwrap();
+        let w = h.app.scwks.as_ref().unwrap();
+        assert_eq!(w.name, "Life");
+        assert_eq!(w.members.len(), 2);
+        assert!(w.members.iter().all(|m| m.exists), "every member resolves after the reopen");
+        assert_eq!(w.active.as_deref(), Some(bracket.as_str()), "the active member survived");
+        // Change and save one member; the other stays exactly as it was.
+        OpenWorkspace::open_member(&mut h.app, &bracket).unwrap();
+        let plate_before = std::fs::read(&plate_file).unwrap();
+        let bracket_before = std::fs::read(&bracket_file).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        let reply = h.app.run("workspace.save", json!({})).unwrap();
+        assert_eq!(reply["saving"], json!(true));
+        // The changed member's write is in flight; the manifest waits. Answer the member.
+        let (member_path, member_bytes, member_done) = writes.borrow_mut().remove(0);
+        assert_eq!(member_path, bracket_file, "the changed member's file is the one written");
+        assert_ne!(member_bytes, bracket_before, "the write carries the member's new work");
+        member_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        // The manifest's write begins now; answer it.
+        let (_manifest_path, _mb, manifest_done) = writes.borrow_mut().remove(0);
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(!h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace is clean once its writes are durable");
+        assert_eq!(std::fs::read(&plate_file).unwrap(), plate_before, "the other member is untouched");
+    }
+
+    /// A first Save sent through the control channel answers after the write is durable, the way
+    /// every browser workspace save does: the request's own `path` — nested under the command's
+    /// parameters, the way `engine.execute` carries them — names the destination, and the reply
+    /// waits for the manifest's acknowledgment instead of following the command.
+    #[test]
+    fn a_control_channel_first_save_answers_after_the_write_is_durable() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        h.app.run("workspace.new", json!({"name": "Ctrl"})).unwrap();
+        let bracket = write_member_design(&h, "ctrl-bracket.sc");
+        h.app.run("workspace.add_member", json!({"kind": "part_studio", "name": "Bracket", "file": bracket})).unwrap();
+        let dest = h.dir.join("ctrl.scwks");
+        let dest = dest.to_str().unwrap().to_string();
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "workspace.save", "params": {"path": dest}}));
+        assert!(crate::control::host_workspace_save(&mut h.app, &req), "the save is intercepted for the browser's host storage");
+        assert!(rx.try_recv().is_err(), "the reply waits for the write, it does not follow the command");
+        crate::save_job::tick(&mut h.app, false);
+        // The members were only just added, not dirty: the manifest write begins and is the only write.
+        let (manifest_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        assert_eq!(manifest_path, dest, "the first Save writes the manifest to the request's `path`");
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let reply = rx.try_recv().expect("the reply follows the durable write");
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["result"]["saved"], json!(true));
+        assert_eq!(reply["result"]["path"], json!(dest));
+        assert!(!h.app.scwks.as_ref().unwrap().dirty, "the workspace is clean once the manifest is durable");
+    }
+
+    /// A save of an already-saved workspace sent through the control channel answers after the
+    /// writes are durable too: the member design's write is acknowledged first and the manifest's
+    /// last, and the reply carries the saved shape only once both have landed.
+    #[test]
+    fn a_control_channel_save_of_a_saved_workspace_answers_after_both_writes() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "workspace.save", "params": {}}));
+        assert!(crate::control::host_workspace_save(&mut h.app, &req), "the save is intercepted for the browser's host storage");
+        assert!(rx.try_recv().is_err(), "the reply waits for the writes, it does not follow the command");
+        crate::save_job::tick(&mut h.app, false);
+        let (member_path, _bytes, member_done) = writes.borrow_mut().remove(0);
+        assert_eq!(member_path, one, "the dirty member's own file is the one written");
+        member_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(rx.try_recv().is_err(), "the reply waits for the manifest write too");
+        let (manifest_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        assert_eq!(manifest_path, ws, "the manifest is written to the workspace's own file");
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let reply = rx.try_recv().expect("the reply follows the durable writes");
+        assert_eq!(reply["ok"], json!(true));
+        assert_eq!(reply["result"]["saved"], json!(true));
+        assert!(!h.app.session.is_dirty(), "the member design took its saved state once acknowledged");
+        assert!(!h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace is clean once its writes are durable");
+    }
+
+    /// A control-channel save whose write fails answers with the error, not with success: the reply
+    /// carries the failure once the write's acknowledgment says it did not land, and the workspace
+    /// stays dirty and retryable the way the window's save does.
+    #[test]
+    fn a_control_channel_save_answers_with_the_error_when_a_write_fails() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, _id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "workspace.save", "params": {}}));
+        assert!(crate::control::host_workspace_save(&mut h.app, &req));
+        crate::save_job::tick(&mut h.app, false);
+        let (_path, _bytes, member_done) = writes.borrow_mut().remove(0);
+        member_done.send(Err("the storage is full".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let reply = rx.try_recv().expect("the failed write answers the reply");
+        assert_eq!(reply["ok"], json!(false));
+        let error = reply["error"].as_str().expect("the reply carries the error");
+        assert!(error.contains("was not saved"), "{error}");
+        assert!(h.app.session.is_dirty(), "the member's work is not durable, so it stays unsaved");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace stays dirty over a member that did not save");
+    }
+
+    /// A workspace save stays refused when one member's write fails while a sibling member's write is
+    /// still in flight: the failure is seen on the tick it arrives, but the save must not answer saved
+    /// once the sibling lands. The manifest is not written and the reply carries the error, so a member
+    /// whose work never reached storage is never reported as saved. This is the multi-member shape of
+    /// the single failed write, where the failure has to outlive the tick that first saw it.
+    #[test]
+    fn a_control_channel_save_stays_refused_when_one_member_fails_while_another_is_in_flight() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        let (ws, id1, id2, _one, _two) = write_two_present(&h);
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        // Both members are made dirty so the save prepares an acknowledged write for each. The last
+        // one opened is the shown session, so the member whose write fails below is the active one.
+        OpenWorkspace::open_member(&mut h.app, &id2).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        OpenWorkspace::open_member(&mut h.app, &id1).unwrap();
+        h.app.run("solid.box", json!({"length": 30, "width": 40, "height": 50})).unwrap();
+        let (req, rx) = crate::control::ControlRequest::new("engine.execute", json!({"command": "workspace.save", "params": {}}));
+        assert!(crate::control::host_workspace_save(&mut h.app, &req));
+        crate::save_job::tick(&mut h.app, false);
+        assert_eq!(writes.borrow().len(), 2, "both dirty members' writes are prepared");
+        // One member's write fails while its sibling is still in flight: the failure is seen this tick.
+        let (_failed_path, _failed_bytes, failed_done) = writes.borrow_mut().remove(0);
+        failed_done.send(Err("the storage is full".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(rx.try_recv().is_err(), "the save is not answered while a sibling write is in flight");
+        // The sibling's write lands. The save must stay refused over the failed member: no manifest
+        // write begins and the reply carries the error, even though the failure was seen an earlier tick.
+        let (_landed_path, _landed_bytes, landed_done) = writes.borrow_mut().remove(0);
+        landed_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        let reply = rx.try_recv().expect("the save answers once the last sibling write lands");
+        assert_eq!(reply["ok"], json!(false), "the save stays refused over the failed member");
+        let error = reply["error"].as_str().expect("the reply carries the error");
+        assert!(error.contains("was not saved"), "{error}");
+        assert!(writes.borrow().is_empty(), "the manifest is not written over the failed member");
+        assert!(h.app.session.is_dirty(), "the failed member's work is not durable, so it stays unsaved");
+        assert!(h.app.scwks.as_ref().unwrap().is_dirty(&h.app), "the workspace stays dirty over the member that did not save");
+    }
+
+    /// The close prompt's Save in the browser waits for the same durability as every other save:
+    /// the workspace stays open while its first Save writes through host storage, and closes only
+    /// once the manifest write is acknowledged.
+    #[test]
+    fn a_browser_close_prompt_save_closes_only_once_the_first_save_is_durable() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        h.app.run("workspace.new", json!({"name": "Fresh"})).unwrap();
+        let part = write_member_design(&h, "part.sc");
+        h.app.run("workspace.add_member", json!({"kind": "part_studio", "name": "One", "file": part})).unwrap();
+        let dest = h.dir.join("fresh.scwks");
+        let picked = dest.to_str().unwrap().to_string();
+        let pick_answer = picked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(pick_answer.clone())))));
+        h.app.run("workspace.close", json!({})).unwrap();
+        assert!(h.app.scwks.as_ref().unwrap().close_pending);
+        crate::scwks::answer_workspace_close(&mut h.app, crate::documents::Answer::Save);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        assert!(h.app.scwks.is_some(), "the workspace stays open while its first Save writes");
+        assert!(h.app.workspace_saving.is_some(), "the first Save is under way through host storage");
+        // The members were only just added, not dirty: the manifest write is the only write.
+        crate::save_job::tick(&mut h.app, false);
+        let (manifest_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        assert_eq!(manifest_path, picked, "the close prompt's Save writes the manifest to the chosen file");
+        manifest_done.send(Ok(())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(h.app.scwks.is_none(), "the workspace closes once the first Save is durable");
+        assert!(!dest.exists(), "the stand-in writes nothing to disk; the acknowledged bytes are the save");
+    }
+
+    /// The close prompt's Save in the browser whose write fails leaves the workspace open and
+    /// retryable: the close simply does not happen, and the failure is reported the way every
+    /// failed save reports.
+    #[test]
+    fn a_browser_close_prompt_save_that_fails_leaves_the_workspace_open() {
+        let mut h = Harness::new();
+        let writes = browser_host(&mut h);
+        h.app.run("workspace.new", json!({"name": "Fresh"})).unwrap();
+        let part = write_member_design(&h, "part.sc");
+        h.app.run("workspace.add_member", json!({"kind": "part_studio", "name": "One", "file": part})).unwrap();
+        let dest = h.dir.join("fresh.scwks");
+        let picked = dest.to_str().unwrap().to_string();
+        let pick_answer = picked.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(pick_answer.clone())))));
+        h.app.run("workspace.close", json!({})).unwrap();
+        crate::scwks::answer_workspace_close(&mut h.app, crate::documents::Answer::Save);
+        crate::file_picker::tick(&mut h.app, &h.ctx);
+        crate::save_job::tick(&mut h.app, false);
+        let (_path, _bytes, manifest_done) = writes.borrow_mut().remove(0);
+        manifest_done.send(Err("the storage is full".into())).unwrap();
+        crate::save_job::tick(&mut h.app, false);
+        assert!(h.app.scwks.is_some(), "the workspace stays open over a failed first Save");
+        assert!(h.app.scwks.as_ref().unwrap().dirty, "the workspace stays dirty and retryable");
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the failed save is reported");
+    }
+
+    /// A member whose file is gone is reported missing, not fatal; when its file comes back, the
+    /// next refresh sees it again.
+    #[test]
+    fn a_missing_member_is_reported_and_recovers_when_its_file_returns() {
+        let mut h = Harness::new();
+        let ws = make_workspace(&h, "proj.scwks");
+        let part = write_member_design(&h, "part.sc");
+        let id = add_member_engine(&ws, "part_studio", "Bracket", Some(&part));
+        h.app.run("workspace.open", json!({"path": ws})).unwrap();
+        let member_exists = |h: &Harness| h.app.scwks.as_ref().unwrap().members.iter().find(|m| m.id == id).unwrap().exists;
+        let missing_names = |h: &Harness| h.app.scwks.as_ref().unwrap().missing.clone();
+        assert!(member_exists(&h), "the member resolves while its file is there");
+        std::fs::remove_file(&part).unwrap();
+        super::refresh_members(&mut h.app, &ws).unwrap();
+        assert!(!member_exists(&h), "the gone file is reported");
+        assert_eq!(missing_names(&h), vec!["Bracket".to_string()]);
+        write_member_design(&h, "part.sc");
+        super::refresh_members(&mut h.app, &ws).unwrap();
+        assert!(member_exists(&h), "the member recovers when its file returns");
+        assert!(missing_names(&h).is_empty());
     }
 }

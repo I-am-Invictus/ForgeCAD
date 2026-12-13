@@ -8,8 +8,8 @@ use std::io::Write;
 use solidcraft_doc::ids::IdSource as DocIdSource;
 use solidcraft_doc::{Document, drawing::Drawing};
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Orientation, PaperSize};
-use solidcraft_workspace::ids::IdSource;
 use solidcraft_workspace::MemberKind;
+use solidcraft_workspace::ids::IdSource;
 
 use super::*;
 use crate::{WORKSPACE_EXT, file_kind, is_workspace_path, read_design, read_drawing, write_design_container, write_drawing_container};

@@ -1325,6 +1325,9 @@ fn services(cc: &eframe::CreationContext<'_>, folder: &DialogFolder) -> Services
         // Already an installed app: only the browser build offers to install.
         install_app: None,
         persist_design: None,
+        // The desktop keeps the files itself: a new member's file is created through the ordinary
+        // synchronous path, where the filesystem refuses a taken path.
+        create_new_file: None,
         can_restore: None,
         restore_file: None,
         download_design: None,

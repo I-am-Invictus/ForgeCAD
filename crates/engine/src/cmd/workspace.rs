@@ -167,13 +167,14 @@ fn store(cmd: &str, path: &str, workspace: &Workspace) -> Result<()> {
 }
 
 /// A member as a command reports it: its id in base32, its kind's word, its name, its file made
-/// whole against the workspace folder, and whether that file is on disk.
+/// whole against the workspace folder, and whether that file is on storage — the disk, or the
+/// browser's own files, which [`solidcraft_io::vfs::exists`] knows how to ask in both places.
 fn member_view(workspace_path: &str, member: &Member) -> MemberView {
     let (path, exists) = match &member.path {
         Some(stored) => {
             let whole = super::design_link::resolve(Some(workspace_path), stored);
             let shown = whole.to_string_lossy().into_owned();
-            let exists = std::path::Path::new(&shown).exists();
+            let exists = solidcraft_io::vfs::exists(&shown);
             (Some(shown), exists)
         }
         None => (None, false),
@@ -213,7 +214,7 @@ fn new(_s: &mut Session, p: &Value) -> Result<Value> {
     let saved = match path {
         Some(path) => {
             workspace_path(cmd, &path)?;
-            if std::path::Path::new(&path).exists() {
+            if solidcraft_io::vfs::exists(&path) {
                 return Err(bad(cmd, format!("{path}: a file is already there; workspace.new makes a new workspace, not a replacement")));
             }
             store(cmd, &path, &workspace)?;

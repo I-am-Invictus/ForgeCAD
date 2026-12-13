@@ -744,6 +744,13 @@ pub struct Services {
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
     pub persist_design: Option<save_job::PersistDesign>,
+    /// A browser creates one new file exclusively: the live storage state is asked for the exact
+    /// path — including files another page created since this page started, which the session's own
+    /// files view never learned of — and a file that is already there is refused, so a member path
+    /// derived after startup cannot silently overwrite it. The write is acknowledged the way a
+    /// prepared save's is. `None` on hosts that keep the files themselves: their exclusive create is
+    /// the filesystem's, and the synchronous member path already refuses a taken path.
+    pub create_new_file: Option<save_job::CreateNewFile>,
     /// Open a dialog for one file of a kind (its name, its extensions): on macOS a dialog allows
     /// only the types it names, so the agent chat's files need a dialog of their own. `None`: the
     /// Open dialog.
@@ -992,6 +999,13 @@ pub struct SolveApp {
     saving: Option<save_job::Saving>,
     host_saves: Vec<save_job::HostSaving>,
     host_save_left_dirty: std::collections::HashSet<u64>,
+    /// A workspace save being written through browser host storage, member designs first and the
+    /// manifest only once every member write is acknowledged (see [`scwks`]).
+    workspace_saving: Option<scwks::WorkspaceSaving>,
+    /// A new workspace member being created through browser host storage: the blank design's file is
+    /// written exclusively and the member recorded only once that write is acknowledged, so a file
+    /// already in storage is never overwritten (see [`scwks`]).
+    member_creating: Option<scwks::MemberCreating>,
     /// A signature check running on a worker (see [`verify_job`]).
     verifying: Option<verify_job::Verifying>,
     /// A Thickness analysis measuring beside the window ([`thickness_job`]).
@@ -1513,6 +1527,8 @@ impl SolveApp {
             saving: None,
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
+            workspace_saving: None,
+            member_creating: None,
             verifying: None,
             thickness_measuring: None,
             drawing_job: None,
@@ -6092,6 +6108,9 @@ impl SolveApp {
         semantic_content::begin(self, ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
         plugin_tint::begin(self, ui.ctx());
+        // An open workspace's member files are checked off the window thread; their answers land
+        // here, before the frame draws the tree and the tabs that show them.
+        scwks::ask_member_presence(self, ui.ctx());
         self.cad_ui(ui, &mut report_input);
         semantic_content::finalize(self, ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
@@ -6628,7 +6647,7 @@ impl SolveApp {
             ctx.request_repaint();
             return;
         };
-        if control::host_save(self, &req) {
+        if control::host_save(self, &req) || control::host_workspace_save(self, &req) || control::host_workspace_add_member(self, &req) {
             ctx.request_repaint();
             return;
         }

@@ -941,6 +941,120 @@ pub(crate) fn host_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
     true
 }
 
+/// A workspace save command a browser answers after the same host write as the toolbar.
+fn workspace_save_command(step: &Value) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(command(step)?)?.id;
+    matches!(id, "workspace.save" | "workspace.save_as").then_some(id)
+}
+
+/// The kind and destination a browser workspace save request names, or `None` when the destination is
+/// not yet known — an unsaved workspace with no `path` — or a `path` that names another file, which
+/// fall through to the ordinary flow, where the first-Save picker and the save's own refusal answer.
+fn workspace_save_request(app: &SolveApp, command: &str, params: &Value) -> Option<(crate::scwks::WorkspaceSaveKind, String)> {
+    use crate::scwks::WorkspaceSaveKind;
+    let w = app.scwks.as_ref()?;
+    match command {
+        "workspace.save" => match w.path.clone() {
+            // A `path` given with a save of an already-saved workspace must name the open
+            // workspace's own file; one that does not falls through, where the save refuses it.
+            Some(path) => {
+                if let Some(given) = params.get("path").and_then(Value::as_str)
+                    && !crate::documents::same_path(given, &path)
+                {
+                    return None;
+                }
+                Some((WorkspaceSaveKind::Save, path))
+            }
+            None => params.get("path").and_then(Value::as_str).map(|p| (WorkspaceSaveKind::First, p.to_string())),
+        },
+        "workspace.save_as" => {
+            let new_path = params.get("new_path").and_then(Value::as_str)?;
+            let kind = if w.path.is_some() { WorkspaceSaveKind::SaveAs } else { WorkspaceSaveKind::First };
+            Some((kind, new_path.to_string()))
+        }
+        _ => None,
+    }
+}
+
+/// A workspace save sent to a browser answers after the same host write as the toolbar: the member
+/// designs are written through host storage and the manifest only once every member write is
+/// acknowledged, and the reply follows that write, not the command. Returns true while the save is
+/// under way.
+pub(crate) fn host_workspace_save(app: &mut SolveApp, req: &ControlRequest) -> bool {
+    if app.services.persist_design.is_none() || !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return false;
+    }
+    let Some(id) = workspace_save_command(&req.params) else { return false };
+    // The command's own parameters are nested: `engine.execute {command, params}`.
+    let Ok(execute): Result<params::Execute, String> = params::parse(&req.params) else { return false };
+    let Some((kind, dest)) = workspace_save_request(app, id, &execute.params()) else { return false };
+    let start = |app: &mut SolveApp| {
+        let scope = request_scope_for_control(&app.session, req)?;
+        vfs::scoped(scope, || crate::scwks::start_workspace_save(app, kind, dest, Some(req.reply.clone()), false))
+    };
+    if let Err(e) = start(app)
+        && let Outcome::Done(reply) = err(e)
+    {
+        let _ = req.reply.send(reply);
+    }
+    true
+}
+
+/// The command id when the step is a `workspace.add_member`, for the browser to answer after its own
+/// host create.
+fn workspace_add_member_command(step: &Value) -> Option<&'static str> {
+    let id = solidcraft_engine::find_command(command(step)?)?.id;
+    matches!(id, "workspace.add_member").then_some(id)
+}
+
+/// Whether a browser answers this `workspace.add_member` with a deferred exclusive create — and the
+/// workspace path, kind and name to create it for: a saved workspace, no existing `file` to record,
+/// and a `path` either absent or naming the open workspace's own file. Anything else — an unsaved
+/// workspace, an existing file, a `path` for another file — is `None`, falling through to the ordinary
+/// flow, where the member is recorded without creating anything or the request's own refusal answers.
+fn workspace_add_member_request(app: &SolveApp, params: &Value) -> Option<(String, String, String)> {
+    let w = app.scwks.as_ref()?;
+    let ws_path = w.path.clone()?;
+    if params.get("file").is_some() {
+        return None;
+    }
+    if let Some(given) = params.get("path").and_then(Value::as_str)
+        && !crate::documents::same_path(given, &ws_path)
+    {
+        return None;
+    }
+    let kind = params.get("kind").and_then(Value::as_str)?.to_string();
+    let name = params.get("name").and_then(Value::as_str)?.to_string();
+    Some((ws_path, kind, name))
+}
+
+/// A member add sent to a browser answers after the same host create as the toolbar: the blank design's
+/// file is written exclusively — the storage's own state asked, so a file another page created since
+/// this page started is seen — and the member is recorded only once that write is acknowledged, so a
+/// member is never recorded over a file the storage already held. Returns true while the create is
+/// under way; the reply follows that write, not the command.
+pub(crate) fn host_workspace_add_member(app: &mut SolveApp, req: &ControlRequest) -> bool {
+    if app.services.create_new_file.is_none() || !matches!(req.method.as_str(), "engine.execute" | "command") {
+        return false;
+    }
+    if workspace_add_member_command(&req.params).is_none() {
+        return false;
+    }
+    // The command's own parameters are nested: `engine.execute {command, params}`.
+    let Ok(execute): Result<params::Execute, String> = params::parse(&req.params) else { return false };
+    let Some((ws_path, kind, name)) = workspace_add_member_request(app, &execute.params()) else { return false };
+    let start = |app: &mut SolveApp| {
+        let scope = request_scope_for_control(&app.session, req)?;
+        vfs::scoped(scope, || crate::scwks::start_member_create(app, ws_path, kind, name, Some(req.reply.clone())))
+    };
+    if let Err(e) = start(app)
+        && let Outcome::Done(reply) = err(e)
+    {
+        let _ = req.reply.send(reply);
+    }
+    true
+}
+
 fn handle_request(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
     let level = match request_param_check(&req.method, &req.params) {
         Ok(level) => level,

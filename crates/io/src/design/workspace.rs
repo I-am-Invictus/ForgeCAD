@@ -17,8 +17,8 @@ use std::io::{Cursor, Read, Seek};
 
 use solidcraft_workspace::{FORMAT_V1, MAX_MANIFEST_BYTES, Workspace};
 
-use super::{PackageReader, PackageWriter, VERSION, invalid, is_design_container};
 use super::drawing::{FileKind, container_kind};
+use super::{PackageReader, PackageWriter, VERSION, invalid, is_design_container};
 use crate::{IoError, MAX_DESIGN_BYTES, Result};
 
 /// The part a workspace container keeps its manifest in.

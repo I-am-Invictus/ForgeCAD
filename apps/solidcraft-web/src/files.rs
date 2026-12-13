@@ -447,6 +447,81 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
     reply
 }
 
+/// Create one new browser file exclusively, for a workspace member's blank design. The live storage
+/// state is asked for this exact file — a file another tab created since this page started is seen
+/// here, though the session's own files view never learned of it — and a file that is already there
+/// is refused, so a member path derived after startup cannot silently overwrite it. The bytes are
+/// written only when nothing is there, and then the engine's files take the file the way every
+/// acknowledged write's does, so the session's own presence checks see it from then on.
+///
+/// The check and the write are not atomic across tabs: two tabs creating the same file at the same
+/// moment can each pass the check before either writes. The Web Locks API is available and could
+/// serialise them, but a lock only binds writers that take it — a file written by devtools, another
+/// same-origin page, or any writer that does not honour the lock is not held off — so the refusal
+/// above stays the protection that always applies, and this race is left open rather than papered
+/// over with a lock that cannot close it on its own.
+pub fn create_exclusive(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiver<SaveOutcome> {
+    let (done, reply) = std::sync::mpsc::channel();
+    let Some(name) = path.strip_prefix(OPFS).map(str::to_string) else {
+        let _ = done.send(Err(format!("{path}: a new member file is saved in browser storage")));
+        return reply;
+    };
+    let files = files.clone();
+    spawn_local(async move {
+        let result = store_checked(&files, &name, &bytes).await;
+        if result.is_ok() {
+            // The engine's files take the new file, so the session's presence checks (`vfs::exists`)
+            // see it from now on — the same view every acknowledged write publishes.
+            vfs::insert(&format!("{OPFS}{name}"), bytes);
+        }
+        let _ = done.send(result);
+        files.wake();
+    });
+    reply
+}
+
+/// The exclusive create itself: the live storage state is asked for this exact file — a file another
+/// tab created since this page started is seen here, though the session's own files view never
+/// learned of it — and the bytes are written only when nothing is there.
+async fn store_checked(files: &Files, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if local_only() {
+        let st = local()?;
+        let key = crate::channel::key(&format!("{LOCAL_PREFIX}{name}"));
+        if st.get_item(&key).ok().flatten().is_some() {
+            return Err(a_file_is_already_there(name));
+        }
+        return write_file(name, bytes).await;
+    }
+    let dir = root().await?;
+    if opfs_file_exists(&dir, name).await? {
+        return Err(a_file_is_already_there(name));
+    }
+    store_opfs(files, name, bytes).await
+}
+
+/// Whether the file is in the live storage: the handle lookup asks the directory itself, not the
+/// session's view of it, so a file another tab created since this page started is seen. A
+/// `NotFoundError` means nothing is there; any other error is a storage failure.
+async fn opfs_file_exists(dir: &FileSystemDirectoryHandle, name: &str) -> Result<bool, String> {
+    let opts = FileSystemGetFileOptions::new();
+    opts.set_create(false);
+    match JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            let not_found = Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).as_deref() == Some("NotFoundError");
+            if not_found {
+                Ok(false)
+            } else {
+                Err(err(e))
+            }
+        }
+    }
+}
+
+fn a_file_is_already_there(name: &str) -> String {
+    format!("a file is already there: {OPFS}{name}")
+}
+
 fn enqueue(files: &Rc<Files>, write: Write) {
     files.writes.borrow_mut().push_back(write);
     if files.writing.replace(true) {

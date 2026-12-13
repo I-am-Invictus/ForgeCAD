@@ -62,6 +62,13 @@ impl Saving {
 
 pub type PersistDesign = Box<dyn Fn(String, Vec<u8>) -> Receiver<Result<(), String>>>;
 
+/// The browser creates one new file exclusively: the live storage state is asked for the exact
+/// path — including files another page created since this page started, which the session's own
+/// files view never learned of — and a file that is already there is refused, so a member path
+/// derived after startup cannot silently overwrite it. The write is acknowledged the way a
+/// prepared save's is: only once the browser has closed the write.
+pub type CreateNewFile = Box<dyn Fn(String, Vec<u8>) -> Receiver<Result<(), String>>>;
+
 pub(crate) struct HostSaving {
     command: &'static str,
     done: Receiver<Result<(), String>>,
@@ -326,6 +333,12 @@ fn offer_container<T>(app: &mut SolveApp, r: &Result<T, String>) {
 /// Take up a finished save (`wait`: wait for a running one).
 pub fn tick(app: &mut SolveApp, wait: bool) {
     tick_host(app);
+    // A browser workspace save runs on this same lifecycle: its member writes and manifest write are
+    // acknowledged here, and the workspace is clean only once the manifest write is acknowledged.
+    crate::scwks::tick_workspace_saving(app);
+    // A browser member creation runs on it too: the exclusive write is acknowledged here, and the
+    // member is recorded only once the file it names is durable — or the refusal is reported.
+    crate::scwks::tick_member_creating(app);
     let Some(saving) = app.saving.take() else { return };
     let command = saving.command;
     let finished = match saving.take_outcome(wait) {
@@ -547,7 +560,7 @@ fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<Save
     (targets, skipped)
 }
 
-fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previous_path: Option<String>) -> Option<String> {
+pub(crate) fn adopt_saved_metadata(app: &mut SolveApp, uid: u64, document_id: &str, previous_path: Option<String>) -> Option<String> {
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let label = crate::agent_label::name_in(language, "file.save");
     let echo = tr!(language, "ui.command_done", command = &label);

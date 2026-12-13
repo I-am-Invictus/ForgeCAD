@@ -764,6 +764,15 @@ impl SolveApp {
 }
 
 pub fn begin(app: &mut SolveApp, path: &str, insert: bool) {
+    // A workspace is not a design: the Start page's Open, a recent entry and a dropped `.scwks`
+    // all come here, and the window answers a workspace the way `doc.open` on one is — the
+    // manifest held beside the tabs, the active member opened — never as a design to load.
+    if !insert && solidcraft_engine::io::is_workspace_path(path) {
+        if let Err(e) = crate::scwks::OpenWorkspace::open(app, path, &json!({"path": path})) {
+            app.set_status(e, true);
+        }
+        return;
+    }
     // Only interactive entry points ask for options. MCP and scripts use begin_request directly.
     if !insert && crate::plugin_menu::offer_import(app, path) {
         return;
@@ -1110,6 +1119,11 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         None if kind.exports() || kind == Kind::ReloadCloud || kind == Kind::UpdateLinks => "",
         None => return Some(req),
     };
+    // A workspace is not a design: `doc.open` on a `.scwks` is the window's workspace machinery
+    // (`SolveApp::run` intercepts it, the way `document.list` is), not a file to load as a design.
+    if kind == Kind::Open && solidcraft_engine::io::is_workspace_path(path) {
+        return Some(req);
+    }
     // This never reaches `control::handle`, so the request's own `param_check` is taken here. The
     // worker's session goes on to be the design's, which keeps its own level: the check comes first.
     let level = match crate::control::request_param_check(&req.method, &req.params) {
